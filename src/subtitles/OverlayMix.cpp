@@ -3186,6 +3186,110 @@ static bool DrawAlphaPlane(RasterizerNfo* info, COverlayGetter* color, MOD_GRADI
 #endif
 
 // Draw
+#if defined(_VSMOD) && (defined(_M_X64) || defined(__wasm_simd128__)) && !defined(VSFM_DISABLE_SCREEN_ROWS)
+// Flat screen blends use three distinct integer divisions. Screen truncates
+// the product of complements. Opacity and ColourOver round separately.
+// A shared overlay with zero inverse alpha stays opaque under shareAlpha.
+static bool DrawFlatScreen(RasterizerNfo* info, COverlayGetter* color, bool body)
+{
+    const int w=info->w, h=info->h, split=info->Sung();
+    if(s_isolated || w<16 || (split && split!=w) || !color->plain() ||
+       (body && info->s!=info->src && info->s!=info->src+1)) return false;
+#ifdef _M_X64
+    if(!vsfm::HasAVX2()) return false;
+#endif
+    const bool shared=shares(info), high=body && info->s!=info->src;
+    const DWORD ink=split ? color->getcolor1(0,0) : color->getcolor2(0,0);
+    const unsigned opacity=ink>>24;
+    if(!opacity) return true;
+    vsfm::DrawingRows(h,w,[&](int first,int last) {
+        for(int r=first;r<last;++r)
+        {
+            info->SaveVideoRow(r);
+            // Load pairs from the even byte even when the full outline
+            // is selected, so the final lane stays inside the allocation.
+            const byte* s=info->src+ptrdiff_t(2)*info->overlayp*r;
+            auto* out=(DWORD*)((char*)info->dst+ptrdiff_t(info->pitch)*r);
+            auto scalar=[&](int x,int end) {
+                for(;x<end;++x)
+                {
+                    const int k=body ? s[2*x+int(high)] : int(s[2*x+1])-s[2*x];
+                    if(k<=0) continue;
+                    DWORD c=ink, d=out[x];
+                    const DWORD a=Of255(k*opacity), b=blendMixColor(&d,&c,BLEND_SCREEN);
+                    const DWORD mixed=ColourOver(d,b,a);
+                    out[x]=shared && (d>>24) ? (mixed&0xffffff)|shareAlpha(d,b,a) : mixed;
+                }
+            };
+            int x=0;
+            for(;x+8<=w;x+=8)
+            {
+#ifdef _M_X64
+                const auto m=_mm_set1_epi16(255);
+                const auto pair=_mm_loadu_si128((const __m128i*)(s+2*x));
+                const auto l=_mm_and_si128(pair,m), u=_mm_srli_epi16(pair,8);
+                const auto k=body ? (high ? u : l) : _mm_subs_epu16(u,l);
+                if(_mm_testz_si128(k,k)) continue;
+                const auto d=_mm256_loadu_si256((const __m256i*)(out+x));
+                if(shared && !_mm256_testz_si256(d,_mm256_set1_epi32(int(0xff000000u))))
+                {
+                    scalar(x,x+8);
+                    continue;
+                }
+                const auto zero=_mm256_setzero_si256(), all=_mm256_set1_epi16(255);
+                const auto inv=_mm256_unpacklo_epi8(_mm256_set1_epi32(int(~ink)),zero);
+                const auto a=_mm256_cvtepu16_epi32(opacity==255 ? k : _mm_mulhi_epu16(
+                    _mm_add_epi16(_mm_mullo_epi16(k,_mm_set1_epi16((short)opacity)),_mm_set1_epi16(128)),
+                    _mm_set1_epi16(257)));
+                const auto rep=_mm256_or_si256(a,_mm256_slli_epi32(a,16));
+                auto mix=[&](__m256i p,__m256i alpha) {
+                    const auto t=_mm256_mullo_epi16(inv,_mm256_sub_epi16(all,p));
+                    const auto q=_mm256_mulhi_epu16(_mm256_add_epi16(t,_mm256_set1_epi16(1)),_mm256_set1_epi16(257));
+                    const auto c=_mm256_and_si256(_mm256_sub_epi16(all,q),_mm256_set1_epi64x(0x000000ff00ff00ffLL));
+                    return Over255(_mm256_add_epi16(_mm256_mullo_epi16(p,_mm256_sub_epi16(all,alpha)),
+                                                     _mm256_mullo_epi16(c,alpha)));
+                };
+                const auto lo=mix(_mm256_unpacklo_epi8(d,zero),_mm256_unpacklo_epi32(rep,rep));
+                const auto hi=mix(_mm256_unpackhi_epi8(d,zero),_mm256_unpackhi_epi32(rep,rep));
+                _mm256_storeu_si256((__m256i*)(out+x),_mm256_packus_epi16(lo,hi));
+#else
+                const auto m=wasm_i16x8_splat(255);
+                const auto pair=wasm_v128_load(s+2*x);
+                const auto l=wasm_v128_and(pair,m), u=wasm_u16x8_shr(pair,8);
+                const auto k=body ? (high ? u : l) : wasm_u16x8_sub_sat(u,l);
+                if(!wasm_v128_any_true(k)) continue;
+                const auto d=wasm_v128_load(out+x), e=wasm_v128_load(out+x+4);
+                if(shared && wasm_v128_any_true(wasm_u32x4_shr(wasm_v128_or(d,e),24)))
+                {
+                    scalar(x,x+8);
+                    continue;
+                }
+                const auto a=opacity==255 ? k : Rounded255(wasm_i16x8_mul(k,wasm_i16x8_splat(opacity)));
+                const auto inv=wasm_i32x4_splat(~ink);
+                auto screen=[&](v128_t p,v128_t c) {
+                    const auto t=wasm_i16x8_add(wasm_i16x8_mul(wasm_i16x8_sub(m,p),c),wasm_i16x8_splat(1));
+                    return wasm_i16x8_sub(m,wasm_u16x8_shr(wasm_i16x8_add(t,wasm_u16x8_shr(t,8)),8));
+                };
+                auto mix=[&](v128_t p,v128_t alpha) {
+                    const auto rb=screen(wasm_v128_and(p,m),wasm_v128_and(inv,m));
+                    const auto ga=screen(wasm_u16x8_shr(p,8),wasm_u16x8_shr(inv,8));
+                    const auto rgb=wasm_v128_and(wasm_v128_or(rb,wasm_i16x8_shl(ga,8)),wasm_i32x4_splat(0xffffff));
+                    return MixFour(p,rgb,alpha);
+                };
+                wasm_v128_store(out+x,mix(d,wasm_i16x8_shuffle(a,a,0,0,1,1,2,2,3,3)));
+                wasm_v128_store(out+x+4,mix(e,wasm_i16x8_shuffle(a,a,4,4,5,5,6,6,7,7)));
+#endif
+            }
+#ifdef _M_X64
+            _mm256_zeroupper();
+#endif
+            scalar(x,w);
+        }
+    },8,16384);
+    return true;
+}
+#endif
+
 void COverlayMixer::Draw(bool Body)
 {
 #ifdef _VSMOD
@@ -3205,6 +3309,9 @@ void COverlayMixer::Draw(bool Body)
     if(Info->mod_grad.borders)
         if(COverlayBorders* borders = dynamic_cast<COverlayBorders*>(Color))
             if(borders->DrawSolid(*this)) return;
+#if (defined(_M_X64) || defined(__wasm_simd128__)) && !defined(VSFM_DISABLE_SCREEN_ROWS)
+    if(Info->mod_blendMode==BLEND_SCREEN && DrawFlatScreen(Info,Color,Body)) return;
+#endif
 #endif
     // a pixel with no coverage leaves dst as it is, so its colour (a noise field can be costly) is not asked for.
     // Rows are independent: with a costly colour they are drawn by several threads.
