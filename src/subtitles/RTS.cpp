@@ -926,9 +926,9 @@ struct WordPaint
     CWord* w;
     CPoint p, org;
     bool full; // the whole paint, or the outline already made drawn again at another subpixel offset
-    bool flatGroup;
+    bool flatGroup, viewport;
     RECT clip;
-    const RECT* Rows() const { return clip.top < clip.bottom ? &clip : nullptr; }
+    const RECT* Rows() const { return !viewport && clip.top < clip.bottom ? &clip : nullptr; }
 };
 
 static thread_local std::vector<WordPaint>* s_paintNotes = NULL;
@@ -1013,7 +1013,7 @@ void CWord::Paint(CPoint p, CPoint org)
         if(!m_fNoted)
         {
             m_fNoted = true;
-            WordPaint n = { this, p, org, !m_fDrawn, false, {} };
+            WordPaint n = { this, p, org, !m_fDrawn, false, false, {} };
             s_paintNotes->push_back(n);
         }
         return;
@@ -1087,7 +1087,7 @@ bool CWord::PaintPath(bool full)
     return !full || CreatePath();
 }
 
-void CWord::PaintApart(CPoint p, CPoint org, bool full, const RECT* rows, bool flatGroup)
+void CWord::PaintApart(CPoint p, CPoint org, bool full, const RECT* rows, bool flatGroup, const RECT* viewport)
 {
     // what Paint does once the outline is made
     if(full)
@@ -1123,7 +1123,7 @@ void CWord::PaintApart(CPoint p, CPoint org, bool full, const RECT* rows, bool f
     {
         const bool ok = Rasterize(p.x, p.y, m_style.fBlur, m_style.beReach, m_style.fGaussianBlurX,
                                   m_style.fGaussianBlurY, FineEdges(), 0, false, fresh ? rows : nullptr,
-                                  m_style.alpha[0] == 255 && !m_style.shadowDepthX && !m_style.shadowDepthY, flatGroup);
+                                  m_style.alpha[0] == 255 && !m_style.shadowDepthX && !m_style.shadowDepthY, flatGroup, full ? viewport : nullptr);
         if(full && !ok) return;
     }
 
@@ -1226,7 +1226,7 @@ static void PaintNoted(std::vector<WordPaint>& notes)
         vsfm::frame_coverage::Bind use(table);
 #endif
         const WordPaint& n = notes[i];
-        n.w->PaintApart(n.p, n.org, n.full, n.Rows(), n.flatGroup);
+        n.w->PaintApart(n.p, n.org, n.full, n.Rows(), n.flatGroup, n.viewport ? &n.clip : nullptr);
     };
 #ifdef __EMSCRIPTEN__
     // CWord::Paint notes each word once. Only serial paints publish
@@ -4877,12 +4877,12 @@ static bool Repaintable(const SSATagBlock& block)
     return animated || fields != 0;
 }
 
-// A fixed Gaussian and an animated opacity can share the same coverage.
+// A fixed drawing or a fixed Gaussian can survive an animated opacity.
 // Keep only a single explicit global alpha pulse. ReadCurve and ParseSSATag
 // still evaluate the transform from its original channels on every seek.
 static bool PulseReplayable(const SSATagBlock& block)
 {
-    bool afterMove = false, way = false, alpha = false, pulse = false, blur = false;
+    bool afterMove = false, way = false, alpha = false, pulse = false, blur = false, drawing = false;
     for(const SSATagSplit& tag : block.tags)
     {
         if(tag.made || tag.preset) return false;
@@ -4903,6 +4903,7 @@ static bool PulseReplayable(const SSATagBlock& block)
             break;
         case Tag_an: case Tag_fs: case Tag_fn: case Tag_p: case Tag_c: case Tag_1c:
             if(tag.params.size()!=1 || tag.params[0].IsEmpty()) return false;
+            if(tag.id == Tag_p) drawing = tag.params[0] == L"1";
             break;
         case Tag_blur:
             if(blur || tag.params.size()!=1 || tag.params[0].IsEmpty()) return false;
@@ -4928,7 +4929,7 @@ static bool PulseReplayable(const SSATagBlock& block)
         default: return false;
         }
     }
-    return pulse && blur;
+    return pulse && (blur || drawing);
 }
 
 #ifndef VSFM_DISABLE_CLIP_REPLAY
@@ -6881,6 +6882,24 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
 #endif
             if(tag.tilde) ReadCurve(p);
             else m_animCurve.reset();
+#ifdef _VSMOD
+            // A pulse is exactly one explicit global alpha followed by a
+            // parameter-free inline curve. Bound the extra program references
+            // to short transforms on a limited number of live subtitles.
+            if(!nested && sub->m_repaint && sub->m_repaint->pulse && m_animCurve &&
+               m_animCurve->params.empty() && p.GetLength() <= 256 &&
+               m_subtitleCache.GetCount() < 2048 && sub->m_repaint->steps.size() == 1)
+            {
+                const auto inner = GetSSATagBlock(p);
+                if(inner->tags.size() == 2 && inner->tags.front().id == Tag_alpha &&
+                   inner->tags.front().params.size() == 1 && inner->tags.back().id == Tag_curve)
+                {
+                    auto& replay = *sub->m_repaint;
+                    replay.pulseCurve = m_animCurve;
+                    replay.steps[0].target = wcstol(inner->tags.front().params[0], NULL, 16) & 255;
+                }
+            }
+#endif
             if(nested < vsfm::kMostNested) ParseSSATag(sub, p, style, org, true, nested + 1);
             m_animCurve.reset();
 
@@ -7421,6 +7440,11 @@ void CRenderedTextSubtitle::ReadCurve(const CStringW& tags)
     const std::shared_ptr<const SSATagBlock> block = GetSSATagBlock(tags);
     for(size_t i = 0; i < block->tags.size(); i++) // the last one counts
         CurveOf(block->tags[i], m_made, m_animCurve, m_animCurveValue);
+    EvaluateCurve();
+}
+
+void CRenderedTextSubtitle::EvaluateCurve()
+{
     if(!m_animCurve) return;
     // as CalcAnimation has the \t's time; p stays 0 before it and 1 after it
     const int s = m_animStart ? m_animStart : 0;
@@ -7963,8 +7987,24 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry)
                 m_animStart = step.start;
                 m_animEnd = step.end;
                 m_animAccel = step.accel;
-                if(step.curve) ReadCurve(step.tags);
-                ParseSSATag(sub, step.tags, st, st, true, 1);
+                if(base.pulseCurve && base.steps.size() == 1)
+                {
+                    // PulseReplayable established an explicit global starting
+                    // alpha. No gradient, outline or layer can override it.
+                    // Use the parser's timing, clipping and byte conversion.
+                    m_animCurve = base.pulseCurve;
+                    memset(m_animCurveValue, 0, sizeof(m_animCurveValue));
+                    EvaluateCurve();
+                    const BYTE alpha = (BYTE)CalcChannel(step.target, base.alpha[0], true);
+                    st.mod_grad.borderAlpha = sub->m_layerAlpha = alpha;
+                    for(int i = 0; i < 4; ++i)
+                        st.mod_grad.alphas[i] = st.alpha[i] = alpha;
+                }
+                else
+                {
+                    if(step.curve) ReadCurve(step.tags);
+                    ParseSSATag(sub, step.tags, st, st, true, 1);
+                }
                 m_animCurve.reset();
             }
             for(int i=0; i<4; ++i)
@@ -8279,7 +8319,7 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry)
         // closing brace. A comparison such as p<0.5 in an inline clip
         // curve is inside it. Reject HTML anywhere in the text that follows.
         const bool clipOnly = sub->m_repaint->clipOnly;
-        const int textAt = clipOnly ? str.Find(L'}') + 1 : 0;
+        const int textAt = (clipOnly || sub->m_repaint->pulse) ? str.Find(L'}') + 1 : 0;
         if(sub->m_fShaken || sub->GetCount() != 1 || sub->GetHead()->GetCount() != 1 ||
            sub->GetHead()->GetHead()->m_style.borderStyle != 0 || !GetAt(entry).effect.IsEmpty() ||
            str.IsEmpty() || str[0] != '{' || str.Find(L'{', 1) >= 0 || str.Find(L'<', textAt) >= 0)
@@ -8742,6 +8782,36 @@ static bool NoteSolidBody(CSubtitle* s, int time, int delay, int now, int alpha,
 }
 
 #if (defined(_M_X64) || defined(__wasm_simd128__)) && defined(_VSMOD) && !defined(VSFM_DISABLE_CLIP_ROWS)
+// Only a freshly transformed fixed-position drawing with a full-frame clip.
+// The word cannot be reused for another placement or a wider clip. Effects
+// that sample the untrimmed coverage, or paint offsets on the same word,
+// are excluded. Hidden groups and visible flat drawings have the same proof.
+static void NoteCoverageWindow(const LineDraw& d, WordPaint& note)
+{
+    const CSubtitle* s = d.s;
+    if(!note.full || !s->m_fAnimated || s->m_repaint || s->stableUntil>=0 ||
+       s->m_stagger || s->m_layers || s->m_fMade || s->m_f3d || s->m_fOccl ||
+       s->m_fShaken || s->m_pClipper || s->m_rectClip || s->m_clipInverse ||
+       s->m_effects[EF_SCROLL] || s->m_effects[EF_BANNER] || s->m_effects[EF_VECTCLP] ||
+       s->blur.mode!=CSubtitle::LineBlur::Off || d.mask || d.maskAt.enable || d.maskAt.feather ||
+       d.nclips!=1 || d.clips[0].left>0 || d.clips[0].top>0 ||
+       d.clips[0].right<d.to.w || d.clips[0].bottom<d.to.h ||
+       s->GetCount()!=1 || s->GetHead()->GetCount()!=1) return;
+    const Effect* way = s->m_effects[EF_MOVE];
+    if(!way || way->param[0] || way->curve || way->param[1]!=way->param[3] ||
+       way->param[2]!=way->param[4]) return;
+    const CWord* w = note.w;
+    const STSStyle& st = w->m_style;
+    const MOD_GRADIENT& g = st.mod_grad;
+    if(w->m_fLineBreak || w->m_ktype || w->m_kstart || w->mLit.on || w->mLit.castOnly ||
+       st.shadowDepthX || st.shadowDepthY || st.borderStyle || st.fBlur || st.fGaussianBlurX || st.fGaussianBlurY ||
+       st.mod_blendMode!=BLEND_NORMAL || st.mod_jitter.enabled || g.dither || g.maskOn || g.borders ||
+       g.mode[0] || g.mode[1] || g.mode[2] || g.mode[3] || g.raysK || g.made ||
+       !dynamic_cast<const CPolygon*>(w)) return;
+    note.viewport = true;
+    note.clip = CRect(0,0,d.to.w,d.to.h);
+}
+
 // Only a single ordinary word with a rectangular clip. Both PaintWords
 // and DrawSolidRun then read the same rows, including when an outline
 // and its fill are painted separately. Cards, layers, masks and effects
@@ -9632,6 +9702,7 @@ void FrameDraw::DrawLine(size_t i, std::vector<WordPaint>* notes)
 #if (defined(_M_X64) || defined(__wasm_simd128__)) && defined(_VSMOD) && !defined(VSFM_DISABLE_CLIP_ROWS)
         if(notes->size() == beforePaint + 1)
         {
+            if(!solid && !rts.m_hdrPass) NoteCoverageWindow(d, notes->back());
             if(!grouped) NoteVisibleRows(d, notes->back());
 #if defined(_M_X64) && !defined(VSFM_DISABLE_FLAT_RANGE)
             else if(solid) notes->back().flatGroup = true;

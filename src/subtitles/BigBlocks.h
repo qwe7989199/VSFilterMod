@@ -78,7 +78,7 @@ namespace vsfm
         P.blocks.erase(P.blocks.begin(), P.blocks.begin() + k);
     }
 
-    inline void* BigAlloc(size_t n)
+    inline void* BigAlloc(size_t n, bool overlay = false)
     {
         if(n < kBigMin)
         {
@@ -103,6 +103,7 @@ namespace vsfm
         }
         BigBlockPool& P = BigBlocks();
         char* got = nullptr;
+        char* smaller = nullptr;
         std::vector<char*> drop;
         {
         Held held(P.lock);
@@ -121,7 +122,26 @@ namespace vsfm
             P.blocks.erase(P.blocks.begin() + bi);
             P.idle -= best;
         }
+        else if(overlay && n >= (size_t(2)<<20) && P.idle > (size_t(16)<<20))
+        {
+            // A growing overlay can leave an entire sequence of successively
+            // larger masks idle. On a miss replace at most one insufficient
+            // block. Same-sized hits and every in-use allocation are untouched.
+            size_t prior = 0;
+            for(int i = 0; i < (int)P.blocks.size(); ++i)
+            {
+                const size_t c = BigCap(P.blocks[i]);
+                if(c < n && c > prior) { bi = i; prior = c; }
+            }
+            if(bi >= 0)
+            {
+                smaller = P.blocks[bi];
+                P.blocks.erase(P.blocks.begin() + bi);
+                P.idle -= prior;
+            }
         }
+        }
+        if(smaller) free(smaller - kBigHead);
         for(char* b : drop) free(b - kBigHead);
         if(got) return got;
         if(n > ((size_t)-1) / 2) return nullptr; // rounded up, it would wrap round

@@ -125,7 +125,7 @@ fn load4(i: u32) -> vec4<u32> {
   return vec4<u32>(split(plane[i]),split(plane[i+1u]));
 }
 
-fn blurCol4(y: u32, i: u32, pitch: u32) {
+fn colSum4(y: u32, i: u32, pitch: u32) -> vec4<u32> {
   let weights = p.dst + pitch*p.h;
   let at = p.src+2u*i;
   var s = load4(at);
@@ -139,8 +139,35 @@ fn blurCol4(y: u32, i: u32, pitch: u32) {
       s += pair*plane[weights+t];
     }
   }
+  return s;
+}
+
+fn writeCol4(i: u32, s: vec4<u32>) {
   let v = min(vec4<u32>(255u),vec4<u32>(round(vec4<f32>(s)*p.factor)));
   plane[p.dst+i] = v.x | (v.y<<8u) | (v.z<<16u) | (v.w<<24u);
+}
+
+// Each nonzero byte of loss is one symmetric, unit-weight box radius.
+// Taps from 1 outwards are checked on the host. The centre is truncated
+// differently from its neighbours, so its signed correction is separate.
+// Addition and subtraction are modulo 2^32, as in the original sum.
+fn slideCol4(y: u32, i: u32, pitch: u32) {
+  let weights = p.dst + pitch*p.h;
+  let centre = plane[weights] - plane[weights+1u];
+  let stride = 2u*pitch;
+  var s = colSum4(y,i,pitch);
+  writeCol4(i,s);
+  for (var j = 1u; j < 8u && y+j < p.h; j++) {
+    let row = y+j;
+    let at = p.src+2u*(i+j*pitch);
+    if (centre != 0u) { s += (load4(at)-load4(at-stride))*centre; }
+    for (var boxes = p.loss; boxes != 0u; boxes >>= 8u) {
+      let r = boxes & 255u;
+      if (row+r < p.h) { s += load4(at+r*stride); }
+      if (row > r) { s -= load4(at-(r+1u)*stride); }
+    }
+    writeCol4(i+j*pitch,s);
+  }
 }
 
 @compute @workgroup_size(16, 16)
@@ -148,9 +175,14 @@ fn coverage(@builtin(global_invocation_id) xy: vec3<u32>) {
   if (!paired && p.fine == 4u) {
     let quads = (p.w+3u) >> 2u;
     if (xy.x >= quads || xy.y >= p.h) { return; }
+    if (p.operation == 1u && p.loss != 0u) {
+      let y = xy.y*8u;
+      if (y < p.h) { slideCol4(y,y*quads+xy.x,quads); }
+      return;
+    }
     let at = xy.y*quads + xy.x;
     if (p.operation == 0u) { blurRow4(xy.x,at,quads); }
-    else { blurCol4(xy.y,at,quads); }
+    else { writeCol4(at,colSum4(xy.y,at,quads)); }
     return;
   }
   let pitch = select(p.w,(p.w+1u) >> 1u,paired);
@@ -165,6 +197,20 @@ fn coverage(@builtin(global_invocation_id) xy: vec3<u32>) {
 `;
 
 const passWords = 9, passBytes = passWords * 4, maxPasses = 256;
+
+// Pack up to four radii, accounting for repeated differences. Return
+// zero for arbitrary taps, truncated buffers or small filters. Keep the
+// uniform and input layouts identical to the original compact pair.
+function compactBoxes(taps, base, r) {
+  if (r < 20 || r > 128 || base + r >= taps.length || taps[base+1] > 4) return 0;
+  let next = 0, boxes = 0;
+  for (let t = r; t >= 1; --t) {
+    const w = taps[base+t];
+    if (w < next || w > 4) return 0;
+    while (next < w) { boxes = (boxes << 8) | t; ++next; }
+  }
+  return boxes >>> 0;
+}
 
 export class WebGPUCoverage {
   static async create(module, adapter) {
@@ -273,8 +319,16 @@ export class WebGPUCoverage {
           // reserve() gives half the allocation to the readback buffer.
           this.reserve(Math.max(2 * bytes, bytes + scratch));
         } else this.reserve(words * 4 + (compact ? bytes * 2 : bytes));
-        for (let i = 0; i < count; i++)
-          params.set(input.subarray(i * passWords, (i + 1) * passWords), i * stride / 4);
+        const taps = compact ? new Uint32Array(heap.buffer, data, words) : null;
+        for (let i = 0; i < count; i++) {
+          const j = i * passWords, dest = i * stride / 4;
+          params.set(input.subarray(j, j + passWords), dest);
+          if (compact && input[j+4] === 1 && input[j+7] === 4) {
+            const cols = Math.ceil(input[j] / 4), rows = input[j+1];
+            params[dest+6] = cols*rows >= 16384 && rows >= 64
+              ? compactBoxes(taps, input[j+3]+cols*rows, input[j+5]) : 0;
+          }
+        }
         queue.writeBuffer(this.storage, 0, heap.buffer, data, 4 * words);
         queue.writeBuffer(this.uniform, 0, params.buffer, 0, count * stride);
         const encoder = device.createCommandEncoder();
@@ -282,9 +336,10 @@ export class WebGPUCoverage {
         pass.setPipeline(this.pipeline[input[4] >= 2 ? 1 : 0]);
         for (let i = 0; i < count; i++) {
           pass.setBindGroup(0, this.group, this.offsets, i, 1);
-          if (batch) {
+          if (compact) {
             const j = i * passWords;
-            pass.dispatchWorkgroups(Math.ceil(input[j] / 64), Math.ceil(input[j+1] / 16));
+            const slide = input[j+4] === 1 && params[i * stride / 4 + 6] !== 0;
+            pass.dispatchWorkgroups(Math.ceil(input[j] / 64), Math.ceil(input[j+1] / (slide ? 128 : 16)));
           } else pass.dispatchWorkgroups(Math.ceil(pitch / 16), Math.ceil(h / 16));
         }
         pass.end();

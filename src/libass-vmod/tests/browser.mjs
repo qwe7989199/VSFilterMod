@@ -550,9 +550,17 @@ async function checkGaussianJobs(gpu) {
     [1,1,1,1], [2,7,3,0], [3,1,0,2], [4,5,4,4], [5,3,5,5],
     [15,13,6,6], [16,17,7,0], [17,32,0,8], [63,49,13,13],
     [64,9,32,32], [65,61,50,50], [257,259,128,128],
+    // Column tails, partial groups of four packed words, single-axis
+    // passes, truncated centre, repeated radii and both threshold edges.
+    [253,256,20,20,4,[20,19,14,1]], [254,257,36,36,4,[36,34,21,16]],
+    [255,262,95,95,1,[95,42]], [256,259,128,128,1,[128,128]],
+    [257,258,96,0,1,[96]], [258,259,0,112,1,[112,67]],
+    [1001,67,128,128,2,[128,36]], [254,255,36,36,4,[36,32,21,7]],
+    [257,257,19,19,4,[19,17,13,2]],
   ];
-  for (const [w,h,rx,ry] of tests) {
-    const taps = Array.from({length: Math.max(rx,ry)+1}, (_,i) => 1+(i%5));
+  for (const [w,h,rx,ry,centre,boxes] of tests) {
+    const taps = Array.from({length: Math.max(rx,ry)+1}, (_,i) =>
+      !boxes ? 1+(i%5) : i === 0 ? centre : boxes.filter(r => r >= i).length);
     const sum = taps.reduce((a,b) => a+2*b, -taps[0]);
     const source = Uint8Array.from({length: w*h}, (_,i) => i%3 ? 255 : (i*167) % 256);
     const run = async compact => {

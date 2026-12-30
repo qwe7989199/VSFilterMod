@@ -135,7 +135,7 @@ public:
         return m_motionDirty || (m_p.x & 7) != (p.x & 7) || (m_p.y & 7) != (p.y & 7);
     }
     bool NeedsPaint(CPoint p, const RECT* rows) const { return NeedsRasterize(p) || !CoversRows(p.y, rows); }
-    void PaintApart(CPoint p, CPoint org, bool full, const RECT* rows = nullptr, bool flatGroup = false);
+    void PaintApart(CPoint p, CPoint org, bool full, const RECT* rows = nullptr, bool flatGroup = false, const RECT* viewport = nullptr);
 #ifdef _VSMOD
     // \3d: the frame's camera the word is seen through (-1: drawn flat), where its line puts the word's body and where
     // the word was first painted (1/8 pixels). The word is seen at its body's place; a shadow moves it on screen.
@@ -393,7 +393,8 @@ public:
         ClipEdges clip;
         bool updateClip = false, invert = false;
         bool clipOnly = false; // retain the final static colours, even ones after the last transform
-        bool pulse = false; // a global alpha transform over a fixed Gaussian
+        bool pulse = false; // one global alpha transform over fixed coverage
+        std::shared_ptr<const vsfm::made::Tag> pulseCurve; // validated, parameter-free inline program
     };
     std::unique_ptr<Repaint> m_repaint;
     // The interval where no transform changes layout or paint.
@@ -599,6 +600,7 @@ class CRenderedTextSubtitle : public CSimpleTextSubtitle, public ISubPicProvider
 #endif
     // the curve among a \t's tags (the last of them), and how far it has brought the values
     void ReadCurve(const CStringW& tags);
+    void EvaluateCurve();
     bool Bent(const Effect* e, int t1, int t2, int part, double& out);
     // where a tag that goes from one place to another has the line, its \org or its clip at the frame's time
     CPoint PlaceOf(CSubtitle* s, int effect);

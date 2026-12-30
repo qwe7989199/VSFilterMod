@@ -1,4 +1,4 @@
-r"""Animated rectangles must match a fresh parse at every requested time.
+r"""Animated rectangles and pulse curves must match a fresh parse at every requested time.
 
 Set VSFILTERMOD_DLL to the candidate and run python -B tests/t_clip_replay.py.
 Use /DVSFM_DISABLE_CLIP_REPLAY to build the dispatcher's fallback.
@@ -18,7 +18,13 @@ FOUR = (rf'\t(0,470,\clip(0,70,534,214){CURVE})'
         rf'\t(1920,2230,\clip(0,70,534,214){CURVE})'
         rf'\t(2230,2750,\clip(0,70,141,214){CURVE})')
 MOVE = r'\an7\fs136\fad(110,0)\move(5,30,116,85,0,1800)\~vmoe~curve(1-(1-p)^4)'
+PATH = 'm 0 0 l 48 0 48 52 0 52'
+PULSE = (r'\an7\p1\move(21,37,434,211,0,3000)\~vmoe~curve(x=x+9*sin(720*p);y=y+5*cos(180*p))'
+         r'\1c&HB66A23&\alpha&HFF&\t(0,3000,\alpha&H32&\~vmoe~curve(clamp(3*p,0,1)*(1-p^2)))')
 CASES = [
+    ('moving pulse', PULSE, PATH),
+    ('pulse and outline', PULSE + r'\bord3\3a&H60&', PATH),
+    ('pulse and paint', PULSE + r'\t(0,2600,\1c&H11EE67&)', PATH),
     ('single', STATIC + BASE + ONE, 'WEFT'),
     ('four steps', STATIC + BASE + FOUR, 'WEFT'),
     ('coincident endpoints', STATIC + BASE + r'\t(700,700,\clip(33,20,505,279)\~vmoe~curve(p^2))', 'EDGE'),
@@ -62,7 +68,7 @@ for name, tags, body in CASES:
                 elif not changed:
                     changed = not np.array_equal(got, first)
                 tested += 1
-            if name in ('single', 'four steps', 'move and clip', 'live time') and not changed:
+            if name in ('single', 'four steps', 'move and clip', 'live time', 'moving pulse') and not changed:
                 raise AssertionError((name, 'expected visible animation'))
         finally:
             reused.close()

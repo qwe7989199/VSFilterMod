@@ -2886,7 +2886,7 @@ static bool TinyBodyCoverage(unsigned char* dst, int w, int h, const Buffer& spa
 #endif
 
 bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, double fGaussianBlurX, double fGaussianBlurY,
-                           bool fine, int stampLimit, bool deferBlur, const RECT* rows, bool deferRim, bool flatGroup)
+                           bool fine, int stampLimit, bool deferBlur, const RECT* rows, bool deferRim, bool flatGroup, const RECT* viewport)
 {
 #ifdef __EMSCRIPTEN__
     if(mWebMask.ry && (!mWebMask.pending || fBlur || fGaussianBlurX || fGaussianBlurY ||
@@ -2916,11 +2916,13 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
     // a phase change, clearing just the old strip. Keep every byte
     // outside the new clip zero, even when the row stride changes.
     std::unique_ptr<byte, decltype(&vsfm::BigFree)> prior(nullptr, &vsfm::BigFree);
-    const size_t oldSize = (size_t)mOverlayKept;
+    // mOverlayKept is the logical charge, not a capacity guarantee.
+    // Only a complete pair of actual rows can back a reused clip strip.
+    const size_t oldSize = 2 * size_t(mOverlayWidth) * size_t(mOverlayHeight);
     const size_t oldPitch = 2 * (size_t)mOverlayWidth;
     const size_t oldStart = oldPitch * mResolvedTop;
     const size_t oldEnd = oldPitch * mResolvedEnd;
-    if(rows && mResolvedEnd && (!mLent || mLent.use_count()==1)
+    if(rows && mResolvedEnd && oldSize==size_t(mOverlayKept) && (!mLent || mLent.use_count()==1)
 #ifdef VSFM_FRAME_COVERAGE
        && !mSharedBody
 #endif
@@ -2940,6 +2942,9 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
 
 #if (defined(_M_X64) || defined(__wasm_simd128__)) && defined(_VSMOD) && !defined(VSFM_DISABLE_CLIP_ROWS)
     const int placeY = ysub;
+#if defined(VSFM_CONVEX_COVERAGE) && !defined(VSFM_DISABLE_COVERAGE_WINDOW)
+    const int placeX = xsub;
+#endif
 #endif
     xsub &= 7;
     ysub &= 7;
@@ -3038,6 +3043,69 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
 #endif
         if(InterlockedExchangeAdd64(&s_overlaysKept, mOverlayKept) + mOverlayKept <= vsfm::kMostKept)
         {
+#if defined(VSFM_CONVEX_COVERAGE) && defined(_VSMOD) && !defined(VSFM_DISABLE_CLIP_ROWS) && !defined(VSFM_DISABLE_COVERAGE_WINDOW)
+            // The planning walk proved a fixed, single-use, flat drawing.
+            // Charge the original dimensions against both resource limits.
+            // Only the allocation and its local coordinates can be smaller.
+            if(viewport && !rows && !prior && !stampLimit && !deferBlur && !fine &&
+               !fBlur && !fGaussianBlurX && !fGaussianBlurY && !mMotionOn && !lens &&
+               !mKeepSharp && mInnerOutlines.empty() && kCovered == 255 &&
+#ifdef __EMSCRIPTEN__
+               !repeat && !mWebMask.pending &&
+#endif
+               mOverlayKept >= 4*1024*1024 && mOverlayWidth <= 65535 && mOverlayHeight <= 65535)
+            {
+                auto window = [&]() -> bool {
+                    const int64_t ox = (int64_t(placeX)+mOffsetX+4)>>3;
+                    const int64_t oy = (int64_t(placeY)+mOffsetY+4)>>3;
+                    auto bound = [](int64_t x, int end) { return x<=0 ? 0 : x>=end ? end : int(x); };
+                    // Retain a two-pixel guard on each available side.
+                    const int left = bound(viewport->left-ox-2,mOverlayWidth);
+                    const int top = bound(viewport->top-oy-2,mOverlayHeight);
+                    const int w = bound(viewport->right-ox+2,mOverlayWidth)-left;
+                    const int h = bound(viewport->bottom-oy+2,mOverlayHeight)-top;
+                    if(w<128 || h<128 || h>8192 || 8LL*w*h>3*mOverlayKept) return false;
+                    const unsigned dx = unsigned(xsub)-0x40000000u, dy = unsigned(ysub)-0x40000000u;
+                    if(!vsfm::convex_detail::Single(Outline(),mOverlayWidth,mOverlayHeight,dx,dy) ||
+                       !vsfm::convex_detail::Single(mWideOutline,mOverlayWidth,mOverlayHeight,dx,dy))
+                        return false;
+                    // Rebase only on whole pixels, after applying the original
+                    // subpixel phase. Never mutate shared or cached scan data.
+                    tSpanBuffer cropped[2];
+                    std::vector<int> from[2], to[2];
+                    for(int i=0; i<2; ++i)
+                    {
+                        from[i].resize(h); to[i].resize(h);
+                        const auto& plane = i ? mWideOutline : Outline();
+                        cropped[i].reserve((std::min)(plane.size(),size_t(8)*h));
+                        for(const auto& span : plane)
+                        {
+                            const int y = int(uint32_t(span.first>>32)+dy)-8*top;
+                            if(y<0) continue;
+                            if(y>=8*h) break;
+                            const int a = (std::max)(0,int(uint32_t(span.first)+dx)-8*left);
+                            const int b = (std::min)(8*w,int(uint32_t(span.second)+dx)-8*left);
+                            if(a>=b) continue;
+                            const uint64_t row = (uint64_t(0x40000000u+y)<<32)+0x40000000u;
+                            cropped[i].emplace_back(row+a,row+b);
+                        }
+                    }
+                    std::unique_ptr<byte, decltype(&vsfm::BigFree)> pixels(
+                        (byte*)vsfm::BigAlloc(2*size_t(w)*h+32), &vsfm::BigFree);
+                    if(!pixels || !vsfm::ConvexCoverage(pixels.get(),w,h,from,to,cropped[0],cropped[1],0,0))
+                        return false;
+                    mpOverlayBuffer = pixels.release();
+                    mOverlayWidth = w; mOverlayHeight = h;
+                    mOffsetX += 8*left; mOffsetY += 8*top;
+                    return true;
+                };
+                try { if(window()) return true; }
+                catch(const std::bad_alloc&) {}
+#ifdef _MFC_VER
+                catch(CMemoryException* e) { e->Delete(); }
+#endif
+            }
+#endif
             // Respect the pool's size bound. If a new phase needs
             // a larger allocation, return the old one to the pool first.
             reuse = prior && oldSize >= (size_t)mOverlayKept && oldSize / 2 <= (size_t)mOverlayKept;
@@ -3083,7 +3151,7 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
                 }
 #endif
                 // Extra space for vector loads at the end of a blurred plane.
-                mpOverlayBuffer = (byte*)vsfm::BigAlloc((size_t)mOverlayKept + 32);
+                mpOverlayBuffer = (byte*)vsfm::BigAlloc((size_t)mOverlayKept + 32, true);
             }
         }
     }
@@ -3106,6 +3174,7 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
     {
         const auto* prev = run->source;
         if(prev && prev!=this && prev->mpOverlayBuffer && prev->mOverlayKept==mOverlayKept &&
+           prev->mOverlayKept==2LL*prev->mOverlayWidth*prev->mOverlayHeight &&
            run->x==xsub && run->y==ysub &&
            run->gx==fGaussianBlurX && run->gy==fGaussianBlurY &&
            prev->mOverlayWidth==mOverlayWidth && prev->mOverlayHeight==mOverlayHeight &&

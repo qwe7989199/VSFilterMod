@@ -41,14 +41,26 @@ inline int MaskRampPixels(unsigned char* dest, const unsigned char* src,
         const __m256i cover = Body ? inside : _mm256_subs_epu16(_mm256_srli_epi16(v,8),inside);
         if(_mm256_testz_si256(cover, cover)) continue;
         const __m256i* input = (const __m256i*)(matte + 4*x);
-        const __m256i a = _mm256_and_si256(_mm256_srl_epi32(_mm256_loadu_si256(input),bits),mask);
-        const __m256i b = _mm256_and_si256(_mm256_srl_epi32(_mm256_loadu_si256(input+1),bits),mask);
-        const __m256i raw = _mm256_permute4x64_epi64(_mm256_packus_epi32(a,b),0xd8);
-        const __m256i level = shift == 24 ? _mm256_xor_si256(raw,ff) : raw;
-        const __m256i scale = _mm256_sub_epi16(level,_mm256_cmpeq_epi16(level,ff));
-        const __m256i alpha = _mm256_srli_epi16(_mm256_mullo_epi16(opacity,scale),8);
-        const __m256i t = _mm256_add_epi16(_mm256_mullo_epi16(cover,alpha),_mm256_set1_epi16(128));
-        const __m256i weights = _mm256_mulhi_epu16(t,_mm256_set1_epi16(257));
+        const __m256i leftMask = _mm256_loadu_si256(input);
+        const __m256i rightMask = _mm256_loadu_si256(input+1);
+        const __m256i inverse = _mm256_set1_epi32(-16777216);
+        // Alpha mattes often contain long transparent and opaque runs.
+        // IsMaskRamp has proved that these endpoints yield 0 and opacity.
+        if(shift==24 && _mm256_testc_si256(_mm256_and_si256(leftMask,rightMask),inverse)) continue;
+        __m256i weights;
+        if(shift==24 && (color>>24)==255 && _mm256_testz_si256(_mm256_or_si256(leftMask,rightMask),inverse))
+            weights = cover;
+        else
+        {
+            const __m256i a = _mm256_and_si256(_mm256_srl_epi32(leftMask,bits),mask);
+            const __m256i b = _mm256_and_si256(_mm256_srl_epi32(rightMask,bits),mask);
+            const __m256i raw = _mm256_permute4x64_epi64(_mm256_packus_epi32(a,b),0xd8);
+            const __m256i level = shift == 24 ? _mm256_xor_si256(raw,ff) : raw;
+            const __m256i scale = _mm256_sub_epi16(level,_mm256_cmpeq_epi16(level,ff));
+            const __m256i alpha = _mm256_srli_epi16(_mm256_mullo_epi16(opacity,scale),8);
+            const __m256i t = _mm256_add_epi16(_mm256_mullo_epi16(cover,alpha),_mm256_set1_epi16(128));
+            weights = _mm256_mulhi_epu16(t,_mm256_set1_epi16(257));
+        }
         if(_mm256_testz_si256(weights,weights)) continue;
         __m256i* const dst = (__m256i*)(dest + 4*x);
         if(_mm256_testc_si256(weights,ff))

@@ -77,4 +77,14 @@ check(still, MASK, r'\clip(0,176,953,211)\t(0,2000,\clip(0,0,953,531))',
 for extra in (r'\blur3', r'\be4.5', r'\shad13'):
     check(still + extra, MASK, cut, lambda t: (0, 211, W, 261), (1.125,))
 check(still, MASK, r'\iclip(0,211,953,261)', lambda t: (0, 211, W, 261), (1.5,), inverse=True)
+# A growing polygon crosses the four edges and must rebase at fractional positions. A
+# full rectangular clip forces the ordinary path, without changing pixels.
+# Revisit earlier sizes after a large allocation and an identical seek.
+oval = ('m 0 800 b 0 358 358 0 800 0 b 1242 0 1600 358 1600 800 '
+        'b 1600 1242 1242 1600 800 1600 b 358 1600 0 1242 0 800')
+for pos in ('38.375,62.875', '893.875,510.125'):
+    grow = (rf'\an5\pos({pos})\p1\1a&HAD&\bord6\fscx41\fscy41'
+            r'\t(0,1700,\fscx135\fscy135)')
+    check(grow, oval, rf'\clip(0,0,{W},{H})', lambda t: (0, 0, W, H),
+          (1.14, 2.61, 2.17, 1.92, 3.25, 3.25, 1.14))
 print('matching full-frame crops', tested)

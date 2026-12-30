@@ -2910,6 +2910,73 @@ bool COverlayMasked::DrawPlainMask(RasterizerNfo* info, bool body)
     }
     const int shift = g.matteChan ? 8*(4-g.matteChan) : 24;
     const DWORD* screen = g.matteBits + (size_t)y0*g.matteW + (size_t)x0;
+#if defined(__wasm_simd128__) && !defined(VSFM_DISABLE_MASK_RAMP)
+    // Only use a direct alpha ramp after checking every possible table
+    // result. Keep projected, channel, split and overlapping reads unchanged.
+    if(shift == 24 && (!split || split == w) && (!body || info->s == info->src) &&
+       size_t(w)*h >= 32768)
+    {
+        const int64_t first = int64_t(dst), last = first + int64_t(h-1)*info->pitch;
+        const int64_t bytes = int64_t(w)*4;
+        const int64_t maskEnd = int64_t(src) + int64_t(g.matteW)*g.matteH*4;
+        const bool separate = (first >= maskEnd && last >= maskEnd) ||
+                              (first+bytes <= int64_t(src) && last+bytes <= int64_t(src));
+        const DWORD ink = split ? c1 : c2;
+        const int* lut = table[split ? 0 : 1];
+        if(separate && (info->pitch >= bytes || info->pitch <= -bytes) &&
+           vsfm::IsMaskRamp(lut,ink,shift))
+        {
+            if(!(ink>>24)) return true;
+            vsfm::DrawingRows(h,w,[&](int begin, int end) {
+                const auto low = wasm_i16x8_splat(255);
+                const auto solid = wasm_i32x4_splat(ink&0xffffff);
+                const auto opacity = wasm_i16x8_splat(ink>>24);
+                for(int r=begin; r<end; ++r)
+                {
+                    DWORD* out = (DWORD*)((char*)info->dst + ptrdiff_t(info->pitch)*r);
+                    const byte* row = base + ptrdiff_t(2)*info->overlayp*r;
+                    const DWORD* m = screen + size_t(g.matteW)*r;
+                    int x = 0;
+                    for(; x+8<=w; x+=8)
+                    {
+                        const auto pair = wasm_v128_load(row+2*x);
+                        const auto in = wasm_v128_and(pair,low);
+                        const auto k = body ? in : wasm_u16x8_sub_sat(wasm_u16x8_shr(pair,8),in);
+                        if(!wasm_v128_any_true(k)) continue;
+                        const auto a = wasm_v128_load(m+x), b = wasm_v128_load(m+x+4);
+                        // Stored alpha is inverted. Duplicate each alpha byte
+                        // and keep its complemented low byte in a 16-bit lane.
+                        const auto raw = wasm_i8x16_shuffle(a,b,3,3,7,7,11,11,15,15,
+                                                              19,19,23,23,27,27,31,31);
+                        const auto level = wasm_v128_andnot(low,raw);
+                        if(!wasm_v128_any_true(level)) continue;
+                        if((ink>>24)==255 && wasm_i16x8_all_true(
+                                wasm_i16x8_eq(wasm_v128_and(level,k),low)))
+                        {
+                            wasm_v128_store(out+x,solid);
+                            wasm_v128_store(out+x+4,solid);
+                            continue;
+                        }
+                        // floor(level*256/255) equals level + (level==255).
+                        const auto scale = wasm_i16x8_sub(level,wasm_i16x8_eq(level,low));
+                        const auto alpha = wasm_u16x8_shr(wasm_i16x8_mul(opacity,scale),8);
+                        const auto weight = Rounded255(wasm_i16x8_mul(k,alpha));
+                        const auto left = wasm_i16x8_shuffle(weight,weight,0,0,1,1,2,2,3,3);
+                        const auto right = wasm_i16x8_shuffle(weight,weight,4,4,5,5,6,6,7,7);
+                        wasm_v128_store(out+x,MixFour(wasm_v128_load(out+x),solid,left));
+                        wasm_v128_store(out+x+4,MixFour(wasm_v128_load(out+x+4),solid,right));
+                    }
+                    for(; x<w; ++x)
+                    {
+                        const int k = body ? row[2*x] : row[2*x+1]-row[2*x];
+                        if(k>0) out[x] = ColourOver(out[x],ink,Of255(k*lut[m[x]>>24]));
+                    }
+                }
+            },16,131072);
+            return true;
+        }
+    }
+#endif
     const bool packed = vsfm::HasAVX2();
 #if defined(_M_X64) && !defined(VSFM_DISABLE_MASK_RAMP)
     // Exclude overlap in either direction, including a bottom-up destination.
@@ -3223,12 +3290,15 @@ static bool DrawAlphaPlane(RasterizerNfo* info, COverlayGetter* color, MOD_GRADI
 
 // Draw
 #if defined(_VSMOD) && (defined(_M_X64) || defined(__wasm_simd128__)) && !defined(VSFM_DISABLE_SCREEN_ROWS)
-// Flat screen blends use three distinct integer divisions. Screen truncates
-// the product of complements. Opacity and ColourOver round separately.
+// Screen and multiply truncate the channel product. Difference needs
+// only unsigned distances. Opacity and ColourOver round separately.
 // A shared overlay with zero inverse alpha stays opaque under shareAlpha.
-static bool DrawFlatScreen(RasterizerNfo* info, COverlayGetter* color, bool body)
+template<MOD_BLEND Mode>
+static bool DrawFlatBlend(RasterizerNfo* info, COverlayGetter* color, bool body)
 {
     const int w=info->w, h=info->h, split=info->Sung();
+    // In the HDR passes, difference has an additional light factor.
+    if(Mode==BLEND_DIFFERENCE && !(info->hdrK < 0)) return false;
     if(s_isolated || w<16 || (split && split!=w) || !color->plain() ||
        (body && info->s!=info->src && info->s!=info->src+1)) return false;
 #ifdef _M_X64
@@ -3252,7 +3322,7 @@ static bool DrawFlatScreen(RasterizerNfo* info, COverlayGetter* color, bool body
                     const int k=body ? s[2*x+int(high)] : int(s[2*x+1])-s[2*x];
                     if(k<=0) continue;
                     DWORD c=ink, d=out[x];
-                    const DWORD a=Of255(k*opacity), b=blendMixColor(&d,&c,BLEND_SCREEN);
+                    const DWORD a=Of255(k*opacity), b=blendMixColor(&d,&c,Mode);
                     const DWORD mixed=ColourOver(d,b,a);
                     out[x]=shared && (d>>24) ? (mixed&0xffffff)|shareAlpha(d,b,a) : mixed;
                 }
@@ -3273,15 +3343,22 @@ static bool DrawFlatScreen(RasterizerNfo* info, COverlayGetter* color, bool body
                     continue;
                 }
                 const auto zero=_mm256_setzero_si256(), all=_mm256_set1_epi16(255);
-                const auto inv=_mm256_unpacklo_epi8(_mm256_set1_epi32(int(~ink)),zero);
+                const auto solid=_mm256_unpacklo_epi8(_mm256_set1_epi32(int(Mode==BLEND_SCREEN ? ~ink : ink)),zero);
                 const auto a=_mm256_cvtepu16_epi32(opacity==255 ? k : _mm_mulhi_epu16(
                     _mm_add_epi16(_mm_mullo_epi16(k,_mm_set1_epi16((short)opacity)),_mm_set1_epi16(128)),
                     _mm_set1_epi16(257)));
                 const auto rep=_mm256_or_si256(a,_mm256_slli_epi32(a,16));
                 auto mix=[&](__m256i p,__m256i alpha) {
-                    const auto t=_mm256_mullo_epi16(inv,_mm256_sub_epi16(all,p));
-                    const auto q=_mm256_mulhi_epu16(_mm256_add_epi16(t,_mm256_set1_epi16(1)),_mm256_set1_epi16(257));
-                    const auto c=_mm256_and_si256(_mm256_sub_epi16(all,q),_mm256_set1_epi64x(0x000000ff00ff00ffLL));
+                    __m256i result;
+                    if(Mode==BLEND_DIFFERENCE)
+                        result=_mm256_abs_epi16(_mm256_sub_epi16(p,solid));
+                    else
+                    {
+                        const auto t=_mm256_mullo_epi16(solid,Mode==BLEND_SCREEN ? _mm256_sub_epi16(all,p) : p);
+                        const auto q=_mm256_mulhi_epu16(_mm256_add_epi16(t,_mm256_set1_epi16(1)),_mm256_set1_epi16(257));
+                        result=Mode==BLEND_SCREEN ? _mm256_sub_epi16(all,q) : q;
+                    }
+                    const auto c=_mm256_and_si256(result,_mm256_set1_epi64x(0x000000ff00ff00ffLL));
                     return Over255(_mm256_add_epi16(_mm256_mullo_epi16(p,_mm256_sub_epi16(all,alpha)),
                                                      _mm256_mullo_epi16(c,alpha)));
                 };
@@ -3301,16 +3378,24 @@ static bool DrawFlatScreen(RasterizerNfo* info, COverlayGetter* color, bool body
                     continue;
                 }
                 const auto a=opacity==255 ? k : Rounded255(wasm_i16x8_mul(k,wasm_i16x8_splat(opacity)));
-                const auto inv=wasm_i32x4_splat(~ink);
-                auto screen=[&](v128_t p,v128_t c) {
-                    const auto t=wasm_i16x8_add(wasm_i16x8_mul(wasm_i16x8_sub(m,p),c),wasm_i16x8_splat(1));
-                    return wasm_i16x8_sub(m,wasm_u16x8_shr(wasm_i16x8_add(t,wasm_u16x8_shr(t,8)),8));
+                const auto solid=wasm_i32x4_splat(Mode==BLEND_SCREEN ? ~ink : ink);
+                auto product=[&](v128_t p,v128_t c) {
+                    if(Mode==BLEND_SCREEN) p=wasm_i16x8_sub(m,p);
+                    const auto t=wasm_i16x8_add(wasm_i16x8_mul(p,c),wasm_i16x8_splat(1));
+                    const auto q=wasm_u16x8_shr(wasm_i16x8_add(t,wasm_u16x8_shr(t,8)),8);
+                    return Mode==BLEND_SCREEN ? wasm_i16x8_sub(m,q) : q;
                 };
                 auto mix=[&](v128_t p,v128_t alpha) {
-                    const auto rb=screen(wasm_v128_and(p,m),wasm_v128_and(inv,m));
-                    const auto ga=screen(wasm_u16x8_shr(p,8),wasm_u16x8_shr(inv,8));
-                    const auto rgb=wasm_v128_and(wasm_v128_or(rb,wasm_i16x8_shl(ga,8)),wasm_i32x4_splat(0xffffff));
-                    return MixFour(p,rgb,alpha);
+                    v128_t result;
+                    if(Mode==BLEND_DIFFERENCE)
+                        result=wasm_v128_or(wasm_u8x16_sub_sat(p,solid),wasm_u8x16_sub_sat(solid,p));
+                    else
+                    {
+                        const auto rb=product(wasm_v128_and(p,m),wasm_v128_and(solid,m));
+                        const auto ga=product(wasm_u16x8_shr(p,8),wasm_u16x8_shr(solid,8));
+                        result=wasm_v128_or(rb,wasm_i16x8_shl(ga,8));
+                    }
+                    return MixFour(p,wasm_v128_and(result,wasm_i32x4_splat(0xffffff)),alpha);
                 };
                 wasm_v128_store(out+x,mix(d,wasm_i16x8_shuffle(a,a,0,0,1,1,2,2,3,3)));
                 wasm_v128_store(out+x+4,mix(e,wasm_i16x8_shuffle(a,a,4,4,5,5,6,6,7,7)));
@@ -3346,7 +3431,9 @@ void COverlayMixer::Draw(bool Body)
         if(COverlayBorders* borders = dynamic_cast<COverlayBorders*>(Color))
             if(borders->DrawSolid(*this)) return;
 #if (defined(_M_X64) || defined(__wasm_simd128__)) && !defined(VSFM_DISABLE_SCREEN_ROWS)
-    if(Info->mod_blendMode==BLEND_SCREEN && DrawFlatScreen(Info,Color,Body)) return;
+    if(Info->mod_blendMode==BLEND_SCREEN && DrawFlatBlend<BLEND_SCREEN>(Info,Color,Body)) return;
+    if(Info->mod_blendMode==BLEND_MULTIPLY && DrawFlatBlend<BLEND_MULTIPLY>(Info,Color,Body)) return;
+    if(Info->mod_blendMode==BLEND_DIFFERENCE && DrawFlatBlend<BLEND_DIFFERENCE>(Info,Color,Body)) return;
 #endif
 #endif
     // a pixel with no coverage leaves dst as it is, so its colour (a noise field can be costly) is not asked for.
