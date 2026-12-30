@@ -30,8 +30,26 @@
 #include "BigBlocks.h"
 #include "WidenMemo.h"
 #include "WidenReach.h"
+#include "WidenChains.h"
 #include "ScanMemo.h"
+#if defined(_M_X64) && !defined(VSFM_DISABLE_SCAN_RUNS)
+#include "ScanRuns.h"
+#define VSFM_SCAN_RUNS
+#endif
+#if (defined(_M_X64) || defined(__wasm_simd128__)) && defined(_VSMOD) && !defined(VSFM_DISABLE_BODY_COVERAGE)
+#define VSFM_BODY_COVERAGE
+#include "BodyCoverage.h"
+#endif
+#if defined(_M_X64) && defined(_VSMOD) && !defined(VSFM_DISABLE_DUAL_COVERAGE)
+#define VSFM_DUAL_COVERAGE
+#include "DualCoverage.h"
+#endif
+#if (defined(_M_X64) || defined(__wasm_simd128__)) && !defined(VSFM_DISABLE_SCAN_SIDES)
+#include "ScanSides.h"
+#endif
+#ifdef __EMSCRIPTEN__
 #include "WidenBits.h"
+#endif
 #ifdef VMOD_WEB_HELPERS
 #include "../libass-vmod/platform/WebPool.h"
 #endif
@@ -42,10 +60,17 @@
 #include "LetterSize.h"
 #endif
 #include "Rasterizer.h"
+#ifdef VSFM_FRAME_COVERAGE
+#include "FrameCoverage.h"
+#endif
 #include "DrawList.h"
 #if defined(__wasm_simd128__) || defined(_M_X64)
 #define VMOD_SPAN_PREFIX
 #include "SpanCoverage.h"
+#if defined(_VSMOD) && !defined(VSFM_DISABLE_CONVEX_COVERAGE)
+#include "ConvexCoverage.h"
+#define VSFM_CONVEX_COVERAGE
+#endif
 #endif
 #include "Blur.h"
 #include "OverlayMix.h"
@@ -66,6 +91,7 @@
 float Rasterizer::CoverageAt(double u, double v, int ax, int ay, bool border) const
 {
     if(!mpOverlayBuffer || mOverlayWidth <= 0 || mOverlayHeight <= 0) return 0;
+    CompleteRim();
     // as Draw places the overlay: its top left pixel at ((ax + mOffsetX + 4) >> 3, (ay + mOffsetY + 4) >> 3)
     const double x = u - ((ax + mOffsetX + 4) >> 3) - 0.5, y = v - ((ay + mOffsetY + 4) >> 3) - 0.5;
     if(x < -1 || y < -1 || x > mOverlayWidth || y > mOverlayHeight) return 0;
@@ -80,7 +106,7 @@ float Rasterizer::CoverageAt(double u, double v, int ax, int ay, bool border) co
     return (float)min(1.0, c / kCovered);
 }
 
-const BYTE* Rasterizer::Coverage(int ax, int ay, int& w, int& h, int& x, int& y) const
+const BYTE* Rasterizer::Coverage(int ax, int ay, int& w, int& h, int& x, int& y, bool readFlatRows) const
 {
     w = h = x = y = 0;
     if(!mpOverlayBuffer || mOverlayWidth <= 0 || mOverlayHeight <= 0) return NULL;
@@ -88,6 +114,7 @@ const BYTE* Rasterizer::Coverage(int ax, int ay, int& w, int& h, int& x, int& y)
     h = mOverlayHeight;
     x = (ax + mOffsetX + 4) >> 3;
     y = (ay + mOffsetY + 4) >> 3;
+    if(!readFlatRows || !FlatRows()) CompleteRim();
     return mpOverlayBuffer;
 }
 
@@ -229,11 +256,24 @@ static volatile LONG64 s_overlaysKept = 0;
 
 void Rasterizer::_TrashOverlay()
 {
+    mResolvedTop = mResolvedEnd = 0;
 #ifdef __EMSCRIPTEN__
     mWebMask.id = 0;
 #endif
+#ifdef VSFM_PLAIN_BATCH
+    PlainBatch::BeforeWrite(mpOverlayBuffer);
+#endif
 #ifdef VMOD_PLAIN_BATCH
     PlainBatch::BeforeWrite();
+#endif
+    mRim.reset();
+#if defined(VMOD_NATIVE_REGION) || defined(_M_X64)
+    mSolid = {};
+#endif
+#ifdef VSFM_FRAME_COVERAGE
+#ifndef VSFM_DISABLE_PHASE_TRANSFER
+    mSharedPhase = -1;
+#endif
 #endif
     if(mLent && mLent.use_count() > 1)
     {
@@ -245,11 +285,18 @@ void Rasterizer::_TrashOverlay()
         mpSharp = NULL;
         mpSharpFine[0] = mpSharpFine[1] = NULL;
         mOverlayKept = 0;
+#ifdef VSFM_FRAME_COVERAGE
+        mSharedBody.reset();
+#endif
         mLent.reset();
         return;
     }
     mLent.reset();
-    vsfm::BigFree(mpOverlayBuffer);
+#ifdef VSFM_FRAME_COVERAGE
+    if(mSharedBody) mSharedBody.reset();
+    else
+#endif
+        vsfm::BigFree(mpOverlayBuffer);
     mpOverlayBuffer = NULL;
     for(int k = 0; k < 2; k++)
     {
@@ -271,7 +318,10 @@ void Rasterizer::_TrashOverlay()
 Rasterizer::Bitmaps::~Bitmaps()
 {
     if(!left) return;
-    vsfm::BigFree(overlay);
+#ifdef VSFM_FRAME_COVERAGE
+    if(!shared)
+#endif
+        vsfm::BigFree(overlay);
     vsfm::BigFree(sharp);
     for(int k = 0; k < 2; k++)
     {
@@ -286,12 +336,22 @@ std::shared_ptr<Rasterizer::Bitmaps> Rasterizer::Lend()
     if(mLent) return mLent;
     const Bitmaps s = { mpOverlayBuffer, { mpFine[0], mpFine[1] }, mpSharp, { mpSharpFine[0], mpSharpFine[1] }, mOverlayKept,
                       mOffsetX, mOffsetY, mOverlayWidth, mOverlayHeight, mInkHeight,
-                      mSharpX, mSharpY, mSharpW, mSharpH, mSharpInk, false };
+                      mSharpX, mSharpY, mSharpW, mSharpH, mSharpInk, mRim, mResolvedTop, mResolvedEnd,
+#ifdef VSFM_FRAME_COVERAGE
+                      mSharedBody,
+#endif
+                      false };
     return mLent = std::make_shared<Bitmaps>(s);
 }
 
 void Rasterizer::Swap(Bitmaps& s)
 {
+    mRim.swap(s.rim);
+    std::swap(mResolvedTop, s.resolvedTop);
+    std::swap(mResolvedEnd, s.resolvedEnd);
+#ifdef VSFM_FRAME_COVERAGE
+    mSharedBody.swap(s.shared);
+#endif
     std::swap(mpOverlayBuffer, s.overlay);
     std::swap(mpSharp, s.sharp);
     for(int k = 0; k < 2; k++)
@@ -323,6 +383,9 @@ namespace
         size_t edgeCap;
         size_t* scan;
         size_t scanCap;
+#ifdef VSFM_SCAN_RUNS
+        vsfm::ScanRuns runs;
+#endif
         ScanKept() : edges(nullptr), edgeCap(0), scan(nullptr), scanCap(0) {}
         ~ScanKept() { free(edges); free(scan); }
     };
@@ -485,6 +548,13 @@ void Rasterizer::_EvaluateLine(int x0, int y0, int x1, int y1)
     const __int64 slope = (__int64)(x1-x0)*65536/(y1-y0);
     __int64 acc = (__int64)x0*8192 + ((slope*(y-y0))>>3);
     const int flag = down ^ mEdgeTurned;
+#ifdef VSFM_SCAN_RUNS
+    if(s_scanKept.runs.Add(this,mpEdgeBuffer,mpScanBuffer,first,last+1,flag,acc,slope))
+    {
+        mEdgeNext+=n;
+        return;
+    }
+#endif
     Edge* out = mpEdgeBuffer+mEdgeNext;
     size_t* rows = mpScanBuffer+first;
     for(int i=0; i<n; ++i)
@@ -700,13 +770,52 @@ bool Rasterizer::ScanConvert()
     mPathOffsetX = (int)minx;
     mPathOffsetY = (int)miny;
 
+    // what is filled may be only what goes round one way, as on the screen: a mirrored letter goes the other way round
+    int way = mFill.way;
+    if(way && vsfm::FigureArea(mpPathTypes, mpPathPoints, mPathPoints, mFill.figure) * mFill.area < 0) way = -way;
+    const std::vector<BYTE>* turned = way && !mFill.turned.empty() ? &mFill.turned : NULL;
+
     bool keepPath = false;
+#ifdef VSFM_DISABLE_SHARED_SCAN
     static thread_local vsfm::ScanMemo<POINT,tSpanBuffer> memo;
-    if(!mFill.way && memo.Find(mpPathTypes,mpPathPoints,mPathPoints,mOutline,keepPath))
+#else
+    static vsfm::ScanMemo<POINT,tSpanBuffer> memo;
+#endif
+#ifndef VSFM_DISABLE_SCAN_MEMO
+    // A triangle or rectangle may span thousands of subrows.
+    // Keep tiny primitives out of the shared lookup.
+    bool probe=mPathPoints>=8;
+#ifndef VSFM_DISABLE_SCAN_TALL
+    probe=probe || mHeight>=64;
+#endif
+#ifdef VSFM_DISABLE_SCAN_DIRECTED
+    probe=probe && !way;
+#endif
+    if(probe)
+        mSavedOutline=memo.Find(mpPathTypes,mpPathPoints,mPathPoints,keepPath,way,turned);
+#endif
+    if(mSavedOutline)
     {
         _TrashPath();
         return true;
     }
+
+#if (defined(_M_X64) || defined(__wasm_simd128__)) && !defined(VSFM_DISABLE_SCAN_SIDES)
+    // No linked edge list is needed for exactly one crossing per
+    // direction per row. Include the edge sentinel in the budget.
+    if(mPathPoints>=3 && mPathPoints<=8 && mHeight>=64 &&
+       2LL*mHeight+1<=vsfm::kMostEdges && (mpPathTypes[0]&~PT_CLOSEFIGURE)==PT_MOVETO)
+    {
+        size_t j=1;
+        while(j<mPathPoints && (mpPathTypes[j]&~PT_CLOSEFIGURE)==PT_LINETO) ++j;
+        if(j==mPathPoints && vsfm::ScanSides(mOutline,mpPathPoints,j,way,turned ? (*turned)[0] : 0))
+        {
+            if(keepPath) memo.Keep(mpPathTypes,mpPathPoints,j,mOutline,way,turned);
+            _TrashPath();
+            return true;
+        }
+    }
+#endif
 
     // Initialize edge buffer.  We use edge 0 as a sentinel.
 
@@ -753,6 +862,9 @@ bool Rasterizer::ScanConvert()
         return true;
     }
     memset(mpScanBuffer, 0, mHeight * sizeof(size_t));
+#ifdef VSFM_SCAN_RUNS
+    vsfm::ScanRuns::Scope runScope(kept.runs,this,mPathPoints,mHeight);
+#endif
 
     // Scan convert the outline.  Yuck, Bezier curves....
 
@@ -764,10 +876,6 @@ bool Rasterizer::ScanConvert()
     firstp.x = firstp.y = 0;
     lastp.x = lastp.y = 0;
 
-    // what is filled may be only what goes round one way, as on the screen: a mirrored letter goes the other way round
-    int way = mFill.way;
-    if(way && vsfm::FigureArea(mpPathTypes, mpPathPoints, mPathPoints, mFill.figure) * mFill.area < 0) way = -way;
-    const std::vector<BYTE>* turned = way && !mFill.turned.empty() ? &mFill.turned : NULL;
     size_t figure = 0;
     if(turned) mEdgeTurned = (*turned)[0];
 
@@ -843,7 +951,13 @@ bool Rasterizer::ScanConvert()
 #endif
         mOutline.reserve(mEdgeNext/2);
 
-    for(__int64 y=0; y<mHeight; ++y)
+#ifdef VSFM_SCAN_RUNS
+    const bool grouped=kept.runs.Draw(this,mpEdgeBuffer,mEdgeHeapSize,mpScanBuffer,mOutline,way);
+    const int linkedHeight=grouped ? 0 : mHeight;
+#else
+    const int linkedHeight=mHeight;
+#endif
+    for(__int64 y=0; y<linkedHeight; ++y)
     {
         int* itX1;
         int* itX2;
@@ -857,7 +971,21 @@ bool Rasterizer::ScanConvert()
         else
 #endif
         {
-            if(!mpScanBuffer[y]) continue;
+            const size_t head = mpScanBuffer[y];
+            if(!head) continue;
+            const Edge& a = mpEdgeBuffer[head];
+            if(!a.next) continue;
+#ifndef VSFM_DISABLE_SCAN_PAIR
+            const Edge& b = mpEdgeBuffer[a.next];
+            if(!b.next)
+            {
+                const unsigned __int64 row = (y<<32)+0x4000000040000000LL;
+                vsfm::ScanPair(a.posandflag,b.posandflag,way,[&](size_t l, size_t r) {
+                    if(r>l) mOutline.emplace_back(row+l,row+r);
+                });
+                continue;
+            }
+#endif
             heap.clear();
             for(size_t ptr = mpScanBuffer[y]; ptr; ptr = mpEdgeBuffer[ptr].next)
                 heap.push_back(mpEdgeBuffer[ptr].posandflag);
@@ -915,7 +1043,7 @@ bool Rasterizer::ScanConvert()
 
     if(keepPath)
     {
-        memo.Keep(mpPathTypes,mpPathPoints,mPathPoints,mOutline);
+        memo.Keep(mpPathTypes,mpPathPoints,mPathPoints,mOutline,way,turned);
         _TrashPath();
     }
 
@@ -928,7 +1056,7 @@ bool Rasterizer::ScanConvert()
 using namespace std;
 #endif
 
-void Rasterizer::_OverlapRegion(tSpanBuffer& dst, tSpanBuffer& src, int dx, int dy)
+void Rasterizer::_OverlapRegion(tSpanBuffer& dst, const tSpanBuffer& src, int dx, int dy)
 {
     // dst's spans move to temp and the merge is written back into dst; temp is kept between calls (it is
     // called once per row of the pen when an outline is widened) so its memory is not asked for each time
@@ -941,8 +1069,8 @@ void Rasterizer::_OverlapRegion(tSpanBuffer& dst, tSpanBuffer& src, int dx, int 
 
     tSpanBuffer::iterator itA = temp.begin();
     tSpanBuffer::iterator itAE = temp.end();
-    tSpanBuffer::iterator itB = src.begin();
-    tSpanBuffer::iterator itBE = src.end();
+    tSpanBuffer::const_iterator itB = src.begin();
+    tSpanBuffer::const_iterator itBE = src.end();
 
     // Don't worry -- even if dy<0 this will still work! // G: hehe, the evil twin :)
 
@@ -1114,13 +1242,20 @@ static bool WidenRows(std::vector<WidenSpan>& dst, const std::vector<WidenSpan>&
     const __int64 r0 = (__int64)(src.front().first >> 32), r1 = (__int64)(src.back().first >> 32);
     const int nr = (int)(r1 - r0 + 1);
     const size_t n = src.size();
-    // one span a row, each touching the next: the outline of a simple shape
-    auto& dense = vsfm::WidenBits::Scratch();
-    if(
 #ifdef __EMSCRIPTEN__
-       !coverage &&
+    auto& dense = vsfm::WidenBits::Scratch();
+    if(!coverage && n == (size_t)nr && n*(2LL*ry+1) <= vsfm::kMostWidening &&
+       dense.Connected(dst,src,w,ry)) return true;
 #endif
-       n == (size_t)nr && n*(2LL*ry+1) <= vsfm::kMostWidening && dense.Connected(dst,src,w,ry)) return true;
+#if defined(_M_X64) && !defined(VSFM_DISABLE_WIDEN_CHAINS) && !defined(VSFM_DISABLE_WIDEN_CONNECTED)
+    if(n == (size_t)nr && n*(2LL*ry+1) <= vsfm::kMostWidening && vsfm::HasAVX2() &&
+       vsfm::WidenChains::Scratch().Connected(dst,src,w,ry)) return true;
+#endif
+#if defined(_M_X64) && !defined(VSFM_DISABLE_WIDEN_CHAINS) && !defined(VSFM_DISABLE_WIDEN_DENSE)
+    if(n!=(size_t)nr && n>=128 && n<=131072 && ry>=5 && ry<=96 &&
+       n*(2LL*ry+1)>=32768 && n*(2LL*ry+1)<=vsfm::kMostWidening &&
+       vsfm::HasAVX2() && vsfm::WidenChains::Scratch().Dense(dst,src,w,ry)) return true;
+#endif
     k.at.resize(nr + 1);
     for(size_t i = 0, r = 0; r <= (size_t)nr; r++)
     {
@@ -1133,6 +1268,20 @@ static bool WidenRows(std::vector<WidenSpan>& dst, const std::vector<WidenSpan>&
     long long work = 0;
     for(size_t i = 0; i < n; i++) work += 1 + (long long)k.reachDown[i] + k.reachUp[i];
     if(work > vsfm::kMostWidening) return false;
+#if (defined(_M_X64) || defined(__wasm_simd128__)) && !defined(VSFM_DISABLE_WIDEN_CHAINS)
+    if(work >= 32768
+#ifdef _M_X64
+       && vsfm::HasAVX2()
+#endif
+#ifdef __EMSCRIPTEN__
+       && !coverage
+#endif
+       )
+    {
+        if(vsfm::WidenChains::Scratch().Draw(dst, src, w, ry, k.reachUp.data(),
+                                             k.reachDown.data(), nr, work)) return true;
+    }
+#endif
 #ifdef __EMSCRIPTEN__
 #ifdef VMOD_WEB_HELPERS
     // A long rotating word can be the only job in a frame. Partition
@@ -1296,8 +1445,12 @@ static bool WidenRows(std::vector<WidenSpan>& dst, const std::vector<WidenSpan>&
 // first-paint coverage and materialized outlines.
 static void PenWidths(int* w, int rx, int ry)
 {
+    // Match the Win64 filter's single-precision reciprocal and operation
+    // order. Dividing each product rounds a few half-subpixel ties the
+    // other way (e.g. rx=380, ry=4095, y=2250).
+    const float inv = 1.0f / float(ry);
     for(int y=0; y<=ry; ++y)
-        w[y]=int(0.5 + sqrt(float(ry*ry-y*y))*float(rx)/float(ry));
+        w[y]=int(0.5f + (sqrtf(float(ry*ry-y*y))*float(rx))*inv);
 }
 
 bool Rasterizer::CreateWidenedRegion(int rx, int ry)
@@ -1316,7 +1469,7 @@ bool Rasterizer::CreateWidenedRegion(int rx, int ry)
     // a bitmap too big to be drawn is not worked out
     if((mWidth + 2.0 * mWideBorder) * (mHeight + 2.0 * mWideBorder) > 64 * vsfm::kMostPixels)
     {
-        mOutline.clear();
+        ClearOutline();
         mWideBorder = 0;
         mWidth = mHeight = 0;
         return true;
@@ -1326,7 +1479,12 @@ bool Rasterizer::CreateWidenedRegion(int rx, int ry)
     {
         static thread_local vsfm::WidenMemo<tSpanBuffer> memo;
         bool admit = false;
-        if(memo.Find(mOutline,rx,ry,mWideOutline,admit))
+#ifdef VSFM_DISABLE_WIDEN_OWNER
+        const std::shared_ptr<const tSpanBuffer> owner;
+#else
+        const auto& owner=mSavedOutline;
+#endif
+        if(memo.Find(Outline(),rx,ry,mWideOutline,admit,owner))
         {
 #ifdef __EMSCRIPTEN__
             mWebMask.shape = memo.Identity();
@@ -1337,10 +1495,22 @@ bool Rasterizer::CreateWidenedRegion(int rx, int ry)
 #ifdef __EMSCRIPTEN__
         // Keep the normal cache admission rule for repeated paths. Only
         // a fresh dense outline can skip the intermediate span list.
-        if(direct && !admit && mOutline.size()>=2048 && mOutline.size()<=262144 &&
+        if(direct && !admit && Outline().size()>=2048 && Outline().size()<=262144 &&
            rx>0 && rx<=120 && ry<=64 && mWideOutline.empty() && mInnerOutlines.empty() &&
            !mKeepSharp && mMotionOn==Still && mLensR<.5f)
         {
+#ifdef VSFM_CONVEX_COVERAGE
+            // A large connected outline can keep its two endpoints per
+            // subrow all the way through widening, coverage and drawing.
+            // Connected validates the complete input before writing spans.
+            if(mWidth>=8*128 && int64_t(mWidth)*mHeight>=64*256*1024 &&
+               mOutline.size()*(2LL*ry+1)<=vsfm::kMostWidening)
+            {
+                int pen[65];
+                PenWidths(pen,rx,ry);
+                if(vsfm::WidenBits::Scratch().Connected(mWideOutline,mOutline,pen,ry)) return true;
+            }
+#endif
             mWebMask.rx=rx;
             mWebMask.ry=ry;
             mWebMask.pending=true;
@@ -1351,22 +1521,22 @@ bool Rasterizer::CreateWidenedRegion(int rx, int ry)
         static thread_local std::vector<int> w;
         w.resize(ry + 1);
         PenWidths(w.data(),rx,ry);
-        if(!WidenRows(mWideOutline, mOutline, w.data(), ry))
+        if(!WidenRows(mWideOutline, Outline(), w.data(), ry))
         {
             // not drawn, as one too big
-            mOutline.clear();
+            ClearOutline();
             mWideOutline.clear();
             mWideBorder = 0;
             mWidth = mHeight = 0;
             return true;
         }
-        if(admit) memo.Keep(mOutline,rx,ry,mWideOutline);
+        if(admit) memo.Keep(Outline(),rx,ry,mWideOutline,owner);
     }
     else if(ry == 0 && rx > 0)
     {
         // There are artifacts if we don't make at least two overlaps of the line, even at same Y coord
-        _OverlapRegion(mWideOutline, mOutline, rx, 0);
-        _OverlapRegion(mWideOutline, mOutline, rx, 0);
+        _OverlapRegion(mWideOutline, Outline(), rx, 0);
+        _OverlapRegion(mWideOutline, Outline(), rx, 0);
     }
 
     return true;
@@ -1402,7 +1572,7 @@ void Rasterizer::DeleteOutlines()
     mInnerOutlines.clear();
 #endif
     mWideOutline.clear();
-    mOutline.clear();
+    ClearOutline();
 }
 
 #ifdef _VSMOD
@@ -2646,7 +2816,23 @@ bool Rasterizer::Soften(float* const* planes, int n, int w, int h, int x0, int y
 }
 #endif
 
-bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, double fGaussianBlurX, double fGaussianBlurY, bool fine, int stampLimit, bool deferBlur)
+#if defined(VSFM_FRAME_COVERAGE) && !defined(VSFM_DISABLE_PHASE_TRANSFER)
+void Rasterizer::RequestPhase(vsfm::frame_coverage::Table& table, CPoint p) const
+{
+    const int x = p.x & 7, y = p.y & 7;
+    // Just a hint. Rasterize repeats every size, effect, clip and memory
+    // check on the consuming word before it may use this slot.
+    table.request(Outline(), ((mWidth + x + 7) >> 3) + 1, mOverlayHeight, x, y);
+}
+
+void Rasterizer::OfferPhase(vsfm::frame_coverage::Table& table) const
+{
+    table.offer(Outline(), mOverlayWidth, mOverlayHeight, mSharedPhase & 7, mSharedPhase >> 3, mSharedBody);
+}
+#endif
+
+bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, double fGaussianBlurX, double fGaussianBlurY,
+                           bool fine, int stampLimit, bool deferBlur, const RECT* rows, bool deferRim, bool flatGroup)
 {
 #ifdef __EMSCRIPTEN__
     if(mWebMask.ry && (!mWebMask.pending || fBlur || fGaussianBlurX || fGaussianBlurY ||
@@ -2667,6 +2853,29 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
     if(auto* batch=PlainBatch::Current())
         if(batch->Pending()) batch->Flush();
 #endif
+#ifdef VSFM_PLAIN_BATCH
+    // The clipped path can detach the old buffer before _TrashOverlay.
+    PlainBatch::BeforeWrite(mpOverlayBuffer, true);
+#endif
+    // A restricted overlay was initialized in full, and nothing
+    // outside its resolved rows has been touched since. Reuse it on
+    // a phase change, clearing just the old strip. Keep every byte
+    // outside the new clip zero, even when the row stride changes.
+    std::unique_ptr<byte, decltype(&vsfm::BigFree)> prior(nullptr, &vsfm::BigFree);
+    const size_t oldSize = (size_t)mOverlayKept;
+    const size_t oldPitch = 2 * (size_t)mOverlayWidth;
+    const size_t oldStart = oldPitch * mResolvedTop;
+    const size_t oldEnd = oldPitch * mResolvedEnd;
+    if(rows && mResolvedEnd && (!mLent || mLent.use_count()==1)
+#ifdef VSFM_FRAME_COVERAGE
+       && !mSharedBody
+#endif
+       )
+    {
+        prior.reset(mpOverlayBuffer);
+        mpOverlayBuffer = nullptr;
+    }
+    bool reuse = false;
     _TrashOverlay();
 
     if(!mWidth || !mHeight)
@@ -2675,6 +2884,9 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
         return true;
     }
 
+#if (defined(_M_X64) || defined(__wasm_simd128__)) && defined(_VSMOD) && !defined(VSFM_DISABLE_CLIP_ROWS)
+    const int placeY = ysub;
+#endif
     xsub &= 7;
     ysub &= 7;
 
@@ -2756,6 +2968,9 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
     mOverlayWidth = ((width + 7) >> 3) + 1;
     mOverlayHeight = ((height + 14) >> 3) + 1; // as MOD_GRADIENT::getmixcolor has it
     mInkHeight = height;
+#ifdef VSFM_FRAME_COVERAGE
+    vsfm::frame_coverage::Claim shared;
+#endif
     // A caller with bounded stamp storage can decline a large bitmap
     // before allocating it or doing either blur pass.
     if(stampLimit && (mOverlayWidth > stampLimit || mOverlayHeight > stampLimit)) return false;
@@ -2768,8 +2983,55 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
         mOverlayKept *= 1 + (mInnerOutlines.size() + 1) / 2;
 #endif
         if(InterlockedExchangeAdd64(&s_overlaysKept, mOverlayKept) + mOverlayKept <= vsfm::kMostKept)
-            // (and 32 bytes more: the blurs' vector loads may reach past the last row's end, whose bytes they let go of)
-            mpOverlayBuffer = (byte*)vsfm::BigAlloc((size_t)mOverlayKept + 32);
+        {
+            // Respect the pool's size bound. If a new phase needs
+            // a larger allocation, return the old one to the pool first.
+            reuse = prior && oldSize >= (size_t)mOverlayKept && oldSize / 2 <= (size_t)mOverlayKept;
+            if(reuse) mpOverlayBuffer = prior.release();
+            else
+            {
+                prior.reset();
+#ifdef VSFM_FRAME_COVERAGE
+                // An exact coverage pair depends on both span lists, both
+                // offsets and the row stride. It has no colour or clip state.
+                // Leave short clip rows and single-interval solids to their
+                // existing readers. All sharers retain their own geometry.
+                if(mOverlayKept >= 128*1024 && mOverlayKept <= 8*1024*1024 &&
+#ifdef __EMSCRIPTEN__
+                   !mWebMask.pending && !mWebMask.ry && !mWebMask.rx && mWideOutline.empty() &&
+                   !(repeat && mOverlayKept <= 384*1024) &&
+#endif
+                   !fine && !stampLimit && !deferBlur && !fBlur &&
+                   !fGaussianBlurX && !fGaussianBlurY && !mMotionOn && !lens &&
+                   !mKeepSharp && mInnerOutlines.empty() &&
+                   kCovered == 255 && Outline().size() > 8 * size_t(mOverlayHeight))
+                {
+                    bool complete = true;
+#ifndef VSFM_DISABLE_CLIP_ROWS
+                    if(rows)
+                    {
+                        const int y = (placeY + mOffsetY + 4) >> 3;
+                        complete = rows->top <= y && rows->bottom >= int64_t(y) + mOverlayHeight;
+                    }
+#endif
+                    // The widened mask uses the post-padding subpixel offsets.
+                    // Keep it local to this paint batch: the cross-frame key
+                    // for a body only records its original 8x8 phase.
+                    if(complete && shared.find(Outline(), mOverlayWidth, mOverlayHeight, xsub, ysub, mSharedBody,
+                                               mWideOutline.empty() ? nullptr : &mWideOutline))
+                    {
+                        mpOverlayBuffer = mSharedBody->pixels;
+#ifndef VSFM_DISABLE_PHASE_TRANSFER
+                        if(mWideOutline.empty()) mSharedPhase = static_cast<signed char>(xsub + 8*ysub);
+#endif
+                        return true;
+                    }
+                }
+#endif
+                // Extra space for vector loads at the end of a blurred plane.
+                mpOverlayBuffer = (byte*)vsfm::BigAlloc((size_t)mOverlayKept + 32);
+            }
+        }
     }
     if(!mpOverlayBuffer)
     {
@@ -2778,6 +3040,26 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
         return true;
     }
 #ifdef __EMSCRIPTEN__
+    // Compare both complete, ordered span lists and the padded subpixel
+    // origin. Colours, clips and blending are applied later to each copy.
+    auto* run = WebBlurRun::active;
+    const bool share = run && run->target==this && !repeat && !rows && !reuse && !fine &&
+                       !stampLimit && !deferBlur && mOverlayKept==2LL*mOverlayWidth*mOverlayHeight &&
+                       !fBlur && fGaussianBlur>0 && !blurredAway && !mKeepSharp && mMotionOn==Still &&
+                       !lens && !mWebMask.pending && mInnerOutlines.empty();
+    if(share)
+    {
+        const auto* prev = run->source;
+        if(prev && prev!=this && prev->mpOverlayBuffer && prev->mOverlayKept==mOverlayKept &&
+           run->x==xsub && run->y==ysub &&
+           run->gx==fGaussianBlurX && run->gy==fGaussianBlurY &&
+           prev->mOverlayWidth==mOverlayWidth && prev->mOverlayHeight==mOverlayHeight &&
+           prev->Outline()==Outline() && prev->mWideOutline==mWideOutline)
+        {
+            memcpy(mpOverlayBuffer,prev->mpOverlayBuffer,(size_t)mOverlayKept);
+            return true;
+        }
+    }
     vsfm::WebMasks* masks = nullptr;
     if(repeat && mOverlayKept>=8192 && mOverlayKept<=384*1024)
     {
@@ -2785,7 +3067,57 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
         if(masks && masks->Read(phase,mOverlayWidth,mOverlayHeight,mpOverlayBuffer,mWebMask.id)) return true;
     }
 #endif
-    memset(mpOverlayBuffer, 0, (size_t)mOverlayKept);
+#ifdef VSFM_CONVEX_COVERAGE
+    // Only the full, single-pair path can defer clearing to paintPair.
+    const bool tryConvex = !rows && !reuse && mInnerOutlines.empty() && kCovered == 255 &&
+#ifdef __EMSCRIPTEN__
+        !mWebMask.pending &&
+#endif
+        mOverlayWidth >= 128 && mOverlayKept >= 512 * 1024 &&
+        Outline().size() <= 8 * size_t(mOverlayHeight) && mWideOutline.size() <= 8 * size_t(mOverlayHeight);
+#else
+    const bool tryConvex = false;
+#endif
+#ifdef VSFM_BODY_COVERAGE
+    const bool tryBody = !reuse && !tryConvex && mInnerOutlines.empty() && mWideOutline.empty() &&
+#ifdef __EMSCRIPTEN__
+        !mWebMask.pending && !fGaussianBlur && !fBlur &&
+#endif
+        mOverlayKept >= 128 * 1024 && mOverlayWidth <= 8192 && kCovered == 255;
+#else
+    const bool tryBody = false;
+#endif
+#ifdef VSFM_DUAL_COVERAGE
+    const bool tryDual = !rows && !reuse && !tryConvex && !tryBody && mInnerOutlines.empty() &&
+        !mWideOutline.empty() && mOverlayKept >= 128 * 1024 && kCovered == 255 &&
+        mOverlayWidth <= vsfm::dual_coverage::Limit && vsfm::HasAVX2();
+#else
+    const bool tryDual = false;
+#endif
+    if(reuse) memset(mpOverlayBuffer + oldStart, 0, oldEnd - oldStart);
+    else if(!tryConvex && !tryBody && !tryDual) memset(mpOverlayBuffer, 0, (size_t)mOverlayKept);
+
+#if (defined(_M_X64) || defined(__wasm_simd128__)) && defined(_VSMOD) && !defined(VSFM_DISABLE_CLIP_ROWS)
+    // Retain the complete allocation, pitch, origin, transparent margins
+    // and memory limits. Without spatial effects, rows are independent.
+    if(rows &&
+#ifdef __EMSCRIPTEN__
+       !mWebMask.pending &&
+#endif
+       mOverlayKept >= 128 * 1024 && !fine && !stampLimit && !deferBlur &&
+       !fBlur && !fGaussianBlurX && !fGaussianBlurY && !mMotionOn && !lens &&
+       !mKeepSharp && mInnerOutlines.empty())
+    {
+        const int y = (placeY + mOffsetY + 4) >> 3;
+        const int top = max(0, int(rows->top) - y);
+        const int end = min(mOverlayHeight, int(rows->bottom) - y);
+        if(top < end && end - top <= mOverlayHeight / 2)
+        {
+            mResolvedTop = top;
+            mResolvedEnd = end;
+        }
+    }
+#endif
 
     // the pixels of each row that are covered, from the first to the last: of the body, of the border
     std::vector<int> from[2], to[2];
@@ -2803,9 +3135,9 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
         }
         vsfm::WidenBits::Coverage target = {mpOverlayBuffer,mOverlayWidth,mOverlayHeight,
              unsigned(xsub)-0x40000000u,unsigned(ysub)-0x40000000u,from[1].data(),to[1].data()};
-        if(WidenRows(mWideOutline,mOutline,pen,ry,&target))
+        if(WidenRows(mWideOutline,Outline(),pen,ry,&target))
         {
-            vsfm::AccumulatePlane(mpOverlayBuffer, mOverlayWidth, from[0].data(), to[0].data(), mOutline, xsub, ysub);
+            vsfm::AccumulatePlane(mpOverlayBuffer, mOverlayWidth, from[0].data(), to[0].data(), Outline(), xsub, ysub);
             for(int y=0; y<mOverlayHeight; ++y)
             {
                 byte* row=mpOverlayBuffer+2*size_t(y)*mOverlayWidth;
@@ -2826,22 +3158,114 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
         }
     }
 #endif
-    auto paintPair = [&](byte* pixels, tSpanBuffer& firstPlane, tSpanBuffer& secondPlane)
+    auto paintPair = [&](byte* pixels, const tSpanBuffer& firstPlane, const tSpanBuffer& secondPlane)
     {
-        tSpanBuffer* pOutline[2] = {&firstPlane, &secondPlane};
+        const tSpanBuffer* pOutline[2] = {&firstPlane, &secondPlane};
         for(int i = 0; i < 2; i++)
         {
             from[i].assign(mOverlayHeight, mOverlayWidth); // (a row without any: from its end to its start)
             to[i].assign(mOverlayHeight, 0);
         }
 
+#ifdef VSFM_DUAL_COVERAGE
+        if(tryDual)
+        {
+            if(vsfm::dual_coverage::paint(pixels, mOverlayWidth, mOverlayHeight,
+                                        from[0].data(), to[0].data(), from[1].data(), to[1].data(),
+                                        firstPlane, secondPlane, xsub, ysub)) return;
+            memset(pixels, 0, (size_t)mOverlayKept);
+            for(int i = 0; i < 2; ++i)
+            {
+                from[i].assign(mOverlayHeight, mOverlayWidth);
+                to[i].assign(mOverlayHeight, 0);
+            }
+        }
+#endif
+#ifdef VSFM_BODY_COVERAGE
+        if(tryBody)
+        {
+            if(!mResolvedEnd && vsfm::BodyCoverage(pixels, mOverlayWidth, mOverlayHeight,
+                                                   from[0].data(), to[0].data(), firstPlane, xsub, ysub)) return;
+            // A restricted row range or an unsupported span layout
+            // still uses the normal two-plane accumulation.
+            memset(pixels, 0, (size_t)mOverlayKept);
+            from[0].assign(mOverlayHeight, mOverlayWidth);
+            to[0].assign(mOverlayHeight, 0);
+        }
+#endif
+#ifdef VSFM_CONVEX_COVERAGE
+        if(tryConvex)
+        {
+#ifndef VSFM_DISABLE_RIM_ROWS
+            if(mOverlayWidth <= 65535 && mOverlayHeight <= 16384 &&
+               !fGaussianBlurX && !fGaussianBlurY && !moveR && !lens && !stampLimit && !deferBlur)
+            {
+#if defined(_M_X64) && !defined(VSFM_DISABLE_FLAT_RANGE) && !defined(VSFM_DISABLE_IMPLICIT_RIM)
+                if(flatGroup && secondPlane.empty() && !fine && !fBlur && vsfm::HasAVX2())
+                {
+                    try { mRim = std::make_shared<vsfm::RimMask>(mOverlayHeight, true, true); }
+                    catch(const std::bad_alloc&) {}
+#ifdef _MFC_VER
+                    catch(CMemoryException* e) { e->Delete(); }
+#endif
+                }
+#endif
+                if(!secondPlane.empty())
+                {
+#ifdef VSFM_DISABLE_IMPLICIT_RIM
+                    deferRim = false;
+#endif
+                    bool lazy = !fBlur;
+#if !defined(VSFM_DISABLE_LAZY_EDGE) && !defined(VSFM_DISABLE_EDGE_TILES) && !defined(VSFM_DISABLE_EDGE_STRIPS) && !defined(__EMSCRIPTEN__)
+                    lazy = lazy || (fBlur >= 8 && fBlur <= 256 && fBlur == floor(fBlur));
+#endif
+                    try { mRim = std::make_shared<vsfm::RimMask>(mOverlayHeight, deferRim && !fine && lazy); }
+                    catch(const std::bad_alloc&) {}
+                }
+            }
+#endif
+            vsfm::SolidBox* solid = nullptr;
+#if (defined(VMOD_NATIVE_REGION) || defined(_M_X64)) && !defined(VSFM_DISABLE_SOLID_BOX)
+            if(!fine && !fBlur && !fGaussianBlurX && !fGaussianBlurY && !moveR && !lens && !stampLimit && !deferBlur)
+                solid = &mSolid;
+#endif
+            if(vsfm::ConvexCoverage(pixels, mOverlayWidth, mOverlayHeight, from, to,
+                                    firstPlane, secondPlane, xsub, ysub, RimRows(), mRim && mRim->partial, solid,
+                                    mRim && mRim->bodyOnly)) return;
+            mRim.reset();
+            memset(pixels, 0, (size_t)mOverlayKept);
+        }
+#endif
         for(ptrdiff_t i = countof(pOutline) - 1; i >= 0; i--)
         {
 #ifdef VMOD_SPAN_PREFIX
+#if defined(_VSMOD) && !defined(VSFM_DISABLE_CLIP_ROWS)
+            if(mResolvedEnd)
+            {
+                // Both planes are ordered by eighth-pixel row. Include
+                // every subrow that contributes to either boundary pixel.
+                const tSpanBuffer& spans = *pOutline[i];
+                auto at = [&](int y)
+                {
+                    const unsigned __int64 key = (unsigned __int64)(0x40000000 + 8LL * y - ysub) << 32;
+                    return std::lower_bound(spans.begin(), spans.end(), key,
+                        [](const tSpan& span, unsigned __int64 k) { return span.first < k; });
+                };
+                struct Range
+                {
+                    tSpanBuffer::const_iterator first, last;
+                    tSpanBuffer::const_iterator begin() const { return first; }
+                    tSpanBuffer::const_iterator end() const { return last; }
+                };
+                const Range part = { at(mResolvedTop), at(mResolvedEnd) };
+                vsfm::AccumulatePlane(pixels+i, mOverlayWidth, from[i].data(), to[i].data(), part, xsub, ysub);
+                continue;
+            }
+#endif
             vsfm::AccumulatePlane(pixels+i, mOverlayWidth, from[i].data(), to[i].data(), *pOutline[i], xsub, ysub);
 #else
-            tSpanBuffer::iterator it = pOutline[i]->begin();
-            tSpanBuffer::iterator itEnd = pOutline[i]->end();
+            tSpanBuffer::const_iterator it = pOutline[i]->begin();
+            tSpanBuffer::const_iterator itEnd = pOutline[i]->end();
 
             for(; it != itEnd; ++it)
             {
@@ -2878,7 +3302,8 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
         }
 
         // from the 8 x 8 points of a pixel to 255ths
-        for(int y = 0; y < mOverlayHeight; y++)
+        const int endRow = mResolvedEnd ? mResolvedEnd : mOverlayHeight;
+        for(int y = mResolvedTop; y < endRow; y++)
         {
             byte* const row = pixels + 2 * (size_t)mOverlayWidth * y;
             int x = min(from[0][y], from[1][y]);
@@ -2916,19 +3341,27 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
 #ifdef __EMSCRIPTEN__
     static thread_local vsfm::WebCoverage raw;
     const uint64_t shape = mWebMask.shape;
-    const bool stable = shape && !repeat && !stampLimit && !deferBlur && !fine &&
+    // Convex conversion initializes the whole pair itself and may
+    // keep row bounds for the blur. Raw cache hits only copy the ink.
+    const bool stable = shape && !tryConvex && !repeat && !stampLimit && !deferBlur && !fine &&
                         (fGaussianBlur>0 || fBlur>0) && !mKeepSharp && mMotionOn==Still &&
                         !lens && !moveR && mInnerOutlines.empty();
     const int pad = (xsub-mWideBorder)/8;
     if(!stable || !raw.Read(shape,phase,pad,mOverlayWidth,mOverlayHeight,mpOverlayBuffer,from,to))
     {
-        paintPair(mpOverlayBuffer, mOutline, mWideOutline);
+        paintPair(mpOverlayBuffer, Outline(), mWideOutline);
         if(stable) raw.Keep(shape,phase,pad,mOverlayWidth,mOverlayHeight,mpOverlayBuffer,from,to);
     }
 #else
-    paintPair(mpOverlayBuffer, mOutline, mWideOutline);
+    paintPair(mpOverlayBuffer, Outline(), mWideOutline);
 #endif
 
+#ifdef VSFM_FRAME_COVERAGE
+    shared.publish(mpOverlayBuffer, mSharedBody);
+#ifndef VSFM_DISABLE_PHASE_TRANSFER
+    if(mSharedBody && mWideOutline.empty()) mSharedPhase = static_cast<signed char>(xsub + 8*ysub);
+#endif
+#endif
     const int blurred = !mWideOutline.empty() ? 1 : 0; // the plane that is: the border's, of a body without one its own
 #ifdef _VSMOD
     // the card as it is without its lens (and its moves, where they take what is on it along), for what is on it (Soften)
@@ -3048,7 +3481,8 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
 
     // \be, as many passes as there is time for
     if(fBlur > 0 && !vsfm::EdgeBlur(mpOverlayBuffer, blurred, mOverlayWidth, mOverlayHeight,
-                                    min(fBlur, floor(vsfm::kMostEdgeBlur / ((double)mOverlayWidth * mOverlayHeight)) + 1), mpFine[blurred]))
+                                    min(fBlur, floor(vsfm::kMostEdgeBlur / ((double)mOverlayWidth * mOverlayHeight)) + 1), mpFine[blurred],
+                                    RimRows(), mRim && mRim->partial))
         return(false);
 #ifdef _VSMOD
     if(fBlur > 0 && mpSharp && !vsfm::EdgeBlur(mpSharp, blurred, mSharpW, mSharpH,
@@ -3111,7 +3545,17 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
     }
 #endif
 #ifdef __EMSCRIPTEN__
-    if(masks) masks->Keep(phase,mOverlayWidth,mOverlayHeight,mpOverlayBuffer,mWebMask.id);
+    if(share && !mResolvedEnd && !mRim && mOverlayKept==2LL*mOverlayWidth*mOverlayHeight)
+    {
+        run->source = this;
+        run->x = xsub;
+        run->y = ysub;
+        run->gx = fGaussianBlurX;
+        run->gy = fGaussianBlurY;
+    }
+    // Only fully initialized pairs can populate the full-phase cache.
+    if(masks && !mResolvedEnd && !(mRim && mRim->partial))
+        masks->Keep(phase,mOverlayWidth,mOverlayHeight,mpOverlayBuffer,mWebMask.id);
 #endif
     return true;
 }
@@ -3611,7 +4055,7 @@ bool PieceDraw::Scale()
 // Onto the frame, inside limit. What of it has changed
 CRect PieceDraw::Mix(const CRect& limit)
 {
-#ifdef VMOD_PLAIN_BATCH
+#if defined(VMOD_PLAIN_BATCH) || defined(VSFM_PLAIN_BATCH)
     if(auto* batch = PlainBatch::Current())
     {
         // Only borrow the word's own interleaved coverage. Temporary
@@ -3623,15 +4067,41 @@ CRect PieceDraw::Mix(const CRect& limit)
            info.s == info.src + (border ? 1 : 0))
         {
             const int split = info.Sung();
+            const DWORD first = split ? colour->getcolor1(0,0) : 0;
+            const DWORD second = split < info.w ? colour->getcolor2(0,0) : 0;
+            // No active part of this plain piece can blend a pixel.
+            // Preserve its reported area, including the karaoke split.
+            if(!((first | second) >> 24)) return area;
+            if(body && word.mRim && word.mRim->partial) word.CompleteRim();
+#ifdef VSFM_PLAIN_BATCH
+            if(batch->Add(info, word.mpOverlayBuffer, body, first, second,
+                          body || !word.mRim || word.mRim->bodyOnly ? nullptr : word.RimRows()+info.yo,
+                          body && !border && word.FullBody(info.xo,info.yo,info.w,info.h)))
+                return area;
+#else
             uint64_t* id = nullptr;
 #ifdef __EMSCRIPTEN__
             id = &word.mWebMask.id;
 #endif
-            if(batch->Add(info,body,split ? colour->getcolor1(0,0) : 0,
-                          split<info.w ? colour->getcolor2(0,0) : 0,id)) return area;
+            bool full = false;
+#ifdef VMOD_NATIVE_REGION
+            full = body && !border && word.FullBody(info.xo,info.yo,info.w,info.h);
+#endif
+            if(batch->Add(info,body,first,second,id,full,
+                          body || !word.mRim || word.mRim->bodyOnly ? nullptr : word.RimRows()+info.yo)) return area;
+#endif
         }
         batch->Finish();
     }
+#endif
+    // The ordinary batch above is the only consumer that can use a
+    // partial outline. Give every other mixer the complete pair.
+    word.CompleteRim();
+#ifdef VMOD_NATIVE_REGION
+    if(spd.regionPass && !spd.regionPass->intervals.empty() && spd.regionPass->frame==spd.bits &&
+       body && !border && typ==0 && blend==BLEND_NORMAL && !clipped && !held && !rays && !lit &&
+       !sharp && !rings && !paint.made && !paint.maskOn && !info.dither && !hdr.on &&
+       DrawUnderlayGradient(info,*colour,*spd.regionPass)) return area;
 #endif
 #ifdef VMOD_CSRI
 #ifdef _M_X64
@@ -3710,6 +4180,9 @@ CRect Rasterizer::Draw(SubPicDesc& spd, CRect& clipRect, byte* pAlphaMask, int x
 
     // the frame inside the clip, and what of it the overlay covers. (x+4)>>3 rounds eighths to the nearest whole pixel
     const CRect inside = CRect(0, 0, spd.w, spd.h) & clipRect;
+    // A later draw can ask for more rows than its first paint. Only
+    // ordinary unfiltered coverage can be partial. Rebuild it in full.
+    if(!CoversRows(ysub, &inside) && !Rasterize(xsub, ysub, 0, 0, 0, 0)) return nothing;
     const CPoint corner((xsub + mOffsetX + 4) >> 3, (ysub + mOffsetY + 4) >> 3);
     const CRect area = inside & CRect(corner, CSize(mOverlayWidth, mOverlayHeight));
     if(area.IsRectEmpty()) return nothing;
@@ -3727,6 +4200,12 @@ CRect Rasterizer::DrawNow(SubPicDesc& spd, CRect& clipRect, byte* pAlphaMask, in
     const CPoint corner((xsub + mOffsetX + 4) >> 3, (ysub + mOffsetY + 4) >> 3);
     const CRect area = inside & CRect(corner, CSize(mOverlayWidth, mOverlayHeight));
 
+#ifdef VMOD_NATIVE_REGION
+    if(spd.regionPass && !spd.regionPass->intervals.empty() &&
+       (mod_blendMode!=BLEND_NORMAL || mod_grad.maskOn || mod_vc.tiles || mod_vc.feather ||
+        (typ==0 && mod_grad.raysK>0 && mod_grad.raysL>0)))
+        spd.regionPass->Materialize();
+#endif
     // Those that wait go below this, or are its matte. Glass waits on if this neither lies there nor looks further around:
     // for the matte of a group, for the picture as it was (tiles, rays) or for colours made from it. New glass sees to it itself
     if(mod_blendMode != BLEND_BLOOM || mod_grad.maskOn == 2) DrawGlowsAlone();
@@ -3742,6 +4221,13 @@ CRect Rasterizer::DrawNow(SubPicDesc& spd, CRect& clipRect, byte* pAlphaMask, in
 
     CRect got = nothing;
     {
+        // Custom paint, lighting and effects can sample the bitmap
+        // before Mix. Only plain fills and outlines can wait until then.
+        if(mRim && mRim->partial &&
+           (mRim->bodyOnly || mod_blendMode != BLEND_NORMAL || pAlphaMask || mod_grad.maskOn || mod_grad.borders ||
+            mod_grad.made || mod_grad.raysK || mod_grad.dither || mLit.on || mpSharp ||
+            mod_vc.feather || mod_vc.tiles || s_hdrPass != 0))
+            CompleteRim();
         PieceDraw piece(*this, spd, area, CPoint(xsub, ysub), corner, typ, fBody, fBorder, mod_grad, mod_blendMode);
         piece.Coverage(switchpts, mod_vc, clipRect.bottom, ditherAt);
         if(!piece.KeepSharp(switchpts)) return nothing;

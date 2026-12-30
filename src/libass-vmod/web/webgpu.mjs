@@ -85,8 +85,73 @@ fn filterAxis(x: u32, y: u32, i: u32) -> u32 {
   return min(255u,coverage) | (fine<<8u);
 }
 
+// Four byte samples per invocation. The last word of each input row
+// is zero-padded. Lanes past the right edge never cross into other lanes
+// in the second pass and the host drops those lanes on unpack.
+fn expandBytes(v: u32) -> vec4<u32> {
+  return (vec4<u32>(v) >> vec4<u32>(0u,8u,16u,24u)) & vec4<u32>(255u);
+}
+
+fn blurRow4(x: u32, i: u32, pitch: u32) {
+  let weights = pitch*p.h;
+  var l = expandBytes(plane[i]);
+  var r = l;
+  var s = l;
+  if (p.radius > 0u) {
+    s *= plane[weights];
+    for (var t=1u; t<=p.radius; t+=4u) {
+      let d = (t+3u) >> 2u;
+      var a = vec4<u32>(0u);
+      var b = vec4<u32>(0u);
+      if (x >= d) { a = expandBytes(plane[i-d]); }
+      if (x+d < pitch) { b = expandBytes(plane[i+d]); }
+      s += (vec4<u32>(a.w,l.xyz) + vec4<u32>(r.yzw,b.x)) * plane[weights+t];
+      if (t+1u <= p.radius) { s += (vec4<u32>(a.zw,l.xy) + vec4<u32>(r.zw,b.xy)) * plane[weights+t+1u]; }
+      if (t+2u <= p.radius) { s += (vec4<u32>(a.yzw,l.x) + vec4<u32>(r.w,b.xyz)) * plane[weights+t+2u]; }
+      if (t+3u <= p.radius) { s += (a+b)*plane[weights+t+3u]; }
+      l = a;
+      r = b;
+    }
+  }
+  // The horizontal result is at most 255*64. Keep the same round()
+  // and exact integer representation as the scalar WebGPU path.
+  let v = vec4<u32>(round(vec4<f32>(s)*p.factor));
+  plane[p.dst+2u*i] = v.x | (v.y<<16u);
+  plane[p.dst+2u*i+1u] = v.z | (v.w<<16u);
+}
+
+fn load4(i: u32) -> vec4<u32> {
+  return vec4<u32>(split(plane[i]),split(plane[i+1u]));
+}
+
+fn blurCol4(y: u32, i: u32, pitch: u32) {
+  let weights = pitch*p.h;
+  let at = p.src+2u*i;
+  var s = load4(at);
+  if (p.radius > 0u) {
+    s *= plane[weights];
+    for (var t=1u; t<=p.radius; t++) {
+      let d = 2u*t*pitch;
+      var pair = vec4<u32>(0u);
+      if (y >= t) { pair += load4(at-d); }
+      if (y+t < p.h) { pair += load4(at+d); }
+      s += pair*plane[weights+t];
+    }
+  }
+  let v = min(vec4<u32>(255u),vec4<u32>(round(vec4<f32>(s)*p.factor)));
+  plane[i] = v.x | (v.y<<8u) | (v.z<<16u) | (v.w<<24u);
+}
+
 @compute @workgroup_size(16, 16)
 fn coverage(@builtin(global_invocation_id) xy: vec3<u32>) {
+  if (!paired && p.fine == 4u) {
+    let quads = (p.w+3u) >> 2u;
+    if (xy.x >= quads || xy.y >= p.h) { return; }
+    let at = xy.y*quads + xy.x;
+    if (p.operation == 0u) { blurRow4(xy.x,at,quads); }
+    else { blurCol4(xy.y,at,quads); }
+    return;
+  }
   let pitch = select(p.w,(p.w+1u) >> 1u,paired);
   if (xy.x >= pitch || xy.y >= p.h) { return; }
   let i = xy.y*pitch + xy.x;
@@ -136,6 +201,7 @@ export class WebGPUCoverage {
     this.grid = new WebGrid(device);
     this.particles = new WebParticles(device);
     this.pairedEdges = true;
+    this.gaussianBytes = 1;
     this.render = WebAssembly.promising(module._vmod_render);
     this.renderStill = WebAssembly.promising(module._vmod_render_still);
     this.renderRegion = WebAssembly.promising(module._vmod_render_region);
@@ -182,7 +248,8 @@ export class WebGPUCoverage {
     const queue = device.queue;
     const input = new Uint32Array(heap.buffer, passes, count * passWords);
     const [w, h] = input;
-    const pitch = input[4] >= 2 ? Math.ceil(w / 2) : w;
+    const compact = input[4] === 0 && input[7] === 4;
+    const pitch = compact ? Math.ceil(w / 4) : input[4] >= 2 ? Math.ceil(w / 2) : w;
     if (input[4] >= 2 && words !== pitch * h) {
       this.error = 'Incompatible Wasm and WebGPU edge layouts';
       return 0;
@@ -194,7 +261,7 @@ export class WebGPUCoverage {
       device.pushErrorScope('validation');
       let validation, allocation;
       try {
-        this.reserve(words * 4 + bytes);
+        this.reserve(words * 4 + (compact ? bytes * 2 : bytes));
         for (let i = 0; i < count; i++)
           params.set(input.subarray(i * passWords, (i + 1) * passWords), i * stride / 4);
         queue.writeBuffer(this.storage, 0, heap.buffer, data, 4 * words);

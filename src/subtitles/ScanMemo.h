@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <utility>
 #include <vector>
@@ -31,6 +32,16 @@ inline void SortEdges(int* p, size_t n)
             return;
         }
     }
+}
+
+// Two crossings can only return to winding zero if their directions
+// differ. After sorting, the first crossing selects the orientation.
+template<class Emit>
+inline void ScanPair(int a, int b, int way, Emit emit)
+{
+    const int first = (std::min)(a,b), last = (std::max)(a,b);
+    if(((first^last)&1) && (!way || (first&1)==(way<0)))
+        emit(size_t(first)>>1,size_t(last)>>1);
 }
 
 // Consume one sorted row. Pass through zero-width intervals, letting
@@ -131,12 +142,28 @@ public:
 
 // An animated blur, border or paint can recreate a word while leaving
 // its transformed path untouched. Reuse only the fill spans, before any
-// widening, subpixel placement, blur or colour work. Call with the
-// ordinary non-zero winding rule and coordinates relative to the box.
+// widening, subpixel placement, blur or colour work. Coordinates are
+// relative to the box. Directed fills also need the winding after the
+// mirror test and every per-figure reversal, including empty subpaths.
 template<class Point, class Buffer>
 class ScanMemo
 {
-    enum : size_t { Slots=4, Recent=32, KeyLimit=64*1024, Limit=512*1024 };
+    // A word can be repeated under many clips, on different workers.
+    // Bound the whole table instead of keeping copies on every thread.
+    enum : size_t {
+        KeyLimit=64*1024,
+#ifdef VSFM_DISABLE_SHARED_SCAN
+        Slots=4, Recent=32, Total=2*1024*1024,
+#else
+        Slots=sizeof(void*)==8 ? 48 : 12, Recent=64,
+        Total=sizeof(void*)==8 ? 8*1024*1024 : 2*1024*1024,
+#endif
+#ifdef VSFM_DISABLE_SCAN_LARGE
+        Limit=512*1024
+#else
+        Limit=Total/4
+#endif
+    };
     struct Hint
     {
         size_t n=0;
@@ -151,54 +178,96 @@ class ScanMemo
     struct Entry
     {
         Hint hint;
-        std::vector<unsigned char> types;
+        int way = 0;
+        std::vector<unsigned char> types; // n commands, then any per-figure reversals
         std::vector<Point> points;
-        Buffer spans;
+        std::shared_ptr<const Buffer> spans;
+        size_t Size() const
+        {
+            return types.capacity()+points.capacity()*sizeof(Point)+
+                   spans->capacity()*sizeof(typename Buffer::value_type);
+        }
     };
-    Entry entries[Slots];
+    using Handle = std::shared_ptr<const Entry>;
+    std::mutex guard;
+    Handle entries[Slots];
     Hint recent[Recent];
-    size_t pos=0, next=0;
+    size_t pos=0, count=0, used=0;
 
     static Hint Key(const Point* p, size_t n) { return {n,p[0],p[n/2],p[n-1]}; }
+
+    // Called under guard. A sampled key is never sufficient. Compare all
+    // controls, commands, closures and per-figure reversal flags.
+    const Handle* match(const Hint& h, const unsigned char* types, const Point* points,
+                        int way, const std::vector<unsigned char>* turned) const
+    {
+        const size_t n=h.n, flags=turned ? turned->size() : 0;
+        for(size_t i=0; i<count; ++i)
+        {
+            const auto& e=*entries[i];
+            if(h==e.hint && way==e.way && e.types.size()==n+flags &&
+               !memcmp(points,e.points.data(),n*sizeof(Point)) && !memcmp(types,e.types.data(),n) &&
+               (!flags || !memcmp(turned->data(),e.types.data()+n,flags))) return entries+i;
+        }
+        return nullptr;
+    }
+
 public:
-    bool Find(const unsigned char* types, const Point* points, size_t n, Buffer& out, bool& admit)
+    std::shared_ptr<const Buffer> Find(const unsigned char* types, const Point* points, size_t n,
+              bool& admit, int way = 0, const std::vector<unsigned char>* turned = nullptr)
     {
         admit=false;
-        if(n<8 || n>KeyLimit/(sizeof(Point)+1)) return false;
+        if(n<3 || n>KeyLimit/(sizeof(Point)+1)) return {};
+        const size_t flags = turned ? turned->size() : 0;
+        if(flags > KeyLimit - n*(sizeof(Point)+1)) return {};
         const auto h=Key(points,n);
-        for(const auto& e : entries)
-        {
-            // A sampled key is never sufficient. Compare all controls
-            // and all path commands, including subpath closures.
-            if(!(h==e.hint) || memcmp(points,e.points.data(),n*sizeof(Point)) ||
-               memcmp(types,e.types.data(),n)) continue;
-            try { out=e.spans; }
-            catch(const std::bad_alloc&) { out.clear(); return false; }
-            return true;
-        }
+        std::lock_guard<std::mutex> lock(guard);
+        // The spans outlive eviction without pinning their path keys.
+        if(const auto* hit=match(h,types,points,way,turned)) return (*hit)->spans;
         for(const auto& r : recent)
             if(h==r) { admit=true; break; }
         recent[pos]=h;
         pos=(pos+1)%Recent;
-        return false;
+        return {};
     }
 
-    void Keep(const unsigned char* types, const Point* points, size_t n, const Buffer& spans)
+    void Keep(const unsigned char* types, const Point* points, size_t n, const Buffer& spans,
+              int way = 0, const std::vector<unsigned char>* turned = nullptr)
     {
-        if(spans.size()<64 || spans.size()>(Limit-KeyLimit)/sizeof(typename Buffer::value_type)) return;
+        const size_t flags = turned ? turned->size() : 0;
+        if(n<3 || n>KeyLimit/(sizeof(Point)+1) || flags>KeyLimit-n*(sizeof(Point)+1) ||
+           spans.size()<64 || spans.size()>(Limit-KeyLimit)/sizeof(typename Buffer::value_type)) return;
         try
         {
-            Entry e;
-            e.hint=Key(points,n);
-            e.types.assign(types,types+n);
-            e.points.assign(points,points+n);
-            e.spans=spans;
-            if(e.types.capacity()+e.points.capacity()*sizeof(Point)+
-               e.spans.capacity()*sizeof(typename Buffer::value_type)>Limit) return;
-            entries[next]=std::move(e);
-            next=(next+1)%Slots;
+            // Allocate, copy and release evicted data outside the lock.
+            auto e=std::make_shared<Entry>();
+            e->hint=Key(points,n);
+            e->way=way;
+            e->types.resize(n+flags);
+            memcpy(e->types.data(),types,n);
+            if(flags) memcpy(e->types.data()+n,turned->data(),flags);
+            e->points.assign(points,points+n);
+            e->spans=std::make_shared<Buffer>(spans);
+            const size_t bytes=e->Size();
+            if(bytes>Limit) return;
+            Handle retired[Slots];
+            std::lock_guard<std::mutex> lock(guard);
+            // Several workers can have finished scanning the same path.
+            if(match(e->hint,types,points,way,turned)) return;
+            while(count && (count==Slots || used+bytes>Total))
+            {
+                used-=entries[--count]->Size();
+                retired[count]=std::move(entries[count]);
+            }
+            std::move_backward(entries,entries+count,entries+count+1);
+            entries[0]=std::move(e);
+            used+=bytes;
+            ++count;
         }
         catch(const std::bad_alloc&) {} // The uncached spans are ready.
+#ifdef _MFC_VER
+        catch(CMemoryException* e) { e->Delete(); }
+#endif
     }
 };
 }

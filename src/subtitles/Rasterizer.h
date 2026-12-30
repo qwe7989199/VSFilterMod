@@ -21,7 +21,22 @@
 
 #pragma once
 #include "NativeBackend.h"
+#include "RimRows.h"
+#if defined(__wasm_simd128__) && defined(VMOD_WEB_HELPERS)
+// Share fully resolved coverage only within the current worker batch.
+// The Web mask cache already owns phase reuse between frames.
+#ifndef VSFM_DISABLE_PHASE_TRANSFER
+#define VSFM_DISABLE_PHASE_TRANSFER
+#endif
+#define VSFM_WEB_FRAME_COVERAGE
+#endif
+#if ((defined(_WIN32) && defined(_M_X64)) || defined(VSFM_WEB_FRAME_COVERAGE)) && defined(_VSMOD) && !defined(VSFM_DISABLE_FRAME_COVERAGE)
+#define VSFM_FRAME_COVERAGE
+namespace vsfm { struct SharedBody; namespace frame_coverage { struct Table; } }
+#endif
 
+#include <algorithm>
+#include <memory>
 #include <vector>
 #ifdef __EMSCRIPTEN__
 #include "WebMasks.h"
@@ -261,6 +276,16 @@ private:
     typedef std::vector<tSpan> tSpanBuffer;
 
     tSpanBuffer mOutline;
+    std::shared_ptr<const tSpanBuffer> mSavedOutline;
+    const tSpanBuffer& Outline() const { return mSavedOutline ? *mSavedOutline : mOutline; }
+    void ClearOutline()
+    {
+#if defined(VSFM_FRAME_COVERAGE) && !defined(VSFM_DISABLE_PHASE_TRANSFER)
+        mSharedPhase = -1;
+#endif
+        mSavedOutline.reset();
+        mOutline.clear();
+    }
     tSpanBuffer mWideOutline;
 #ifdef _VSMOD
     // \mbord: the intermediate outlines, innermost first. Their bitmaps follow the body's and
@@ -295,6 +320,37 @@ protected:
 #endif
     int mOffsetX, mOffsetY;
     int mOverlayWidth, mOverlayHeight;
+    // A plain word drawn through a short rectangular clip can have a
+    // partially resolved bitmap. A zero end denotes the complete bitmap.
+    int mResolvedTop = 0, mResolvedEnd = 0;
+    // Optional row limits for subtracting the fill from a large outline.
+    // Owned for exactly as long as the borrowed coverage.
+    std::shared_ptr<vsfm::RimMask> mRim;
+#ifdef VSFM_FRAME_COVERAGE
+    std::shared_ptr<vsfm::SharedBody> mSharedBody;
+#ifndef VSFM_DISABLE_PHASE_TRANSFER
+    // Only while the same immutable scan and the same complete bitmap
+    // are still present. This is the actual raster phase, not placement.
+    signed char mSharedPhase = -1;
+#endif
+#endif
+#if defined(VMOD_NATIVE_REGION) || defined(_M_X64)
+    vsfm::SolidBox mSolid;
+#endif
+    vsfm::RimRow* RimRows() const { return mRim ? mRim->rows.get() : nullptr; }
+    void CompleteRim() const
+    {
+        if(mRim && mRim->partial) mRim->complete(mpOverlayBuffer, mOverlayWidth);
+    }
+    bool CoversRows(int ysub, const RECT* clip) const
+    {
+        if(!mResolvedEnd) return true;
+        if(!clip) return false;
+        const int y = (ysub + mOffsetY + 4) >> 3;
+        const int top = (std::max)(0, int(clip->top) - y);
+        const int end = (std::min)(mOverlayHeight, int(clip->bottom) - y);
+        return top >= end || (top >= mResolvedTop && end <= mResolvedEnd);
+    }
     long long mOverlayKept; // the bitmap's bytes, counted among all there are (Limits.h)
     bool mTooMuch; // the outline has more edges than there may be
     int mInkHeight; // the bitmap's height before it is made whole pixels with a margin, eighths of a pixel
@@ -392,6 +448,13 @@ public:
         long long kept;
         int x, y, w, h, ink;
         int sharpX, sharpY, sharpW, sharpH, sharpInk;
+        // A deferred draw must keep the same coverage and ownership
+        // even if the originating word has already been rasterized again.
+        std::shared_ptr<vsfm::RimMask> rim;
+        int resolvedTop, resolvedEnd;
+#ifdef VSFM_FRAME_COVERAGE
+        std::shared_ptr<vsfm::SharedBody> shared;
+#endif
         bool left; // the word has left them: they go with this
         ~Bitmaps();
     };
@@ -421,7 +484,7 @@ private:
     void _EvaluateBezier(int ptbase, bool fBSpline);
     void _EvaluateLine(int pt1idx, int pt2idx);
     void _EvaluateLine(int x0, int y0, int x1, int y1);
-    static void _OverlapRegion(tSpanBuffer& dst, tSpanBuffer& src, int dx, int dy);
+    static void _OverlapRegion(tSpanBuffer& dst, const tSpanBuffer& src, int dx, int dy);
 public:
 
     Rasterizer();
@@ -434,14 +497,37 @@ public:
     bool PartialEndPath(HDC hdc, long dx, long dy, double grow = 1);
 #endif
     bool ScanConvert();
+#if defined(VSFM_FRAME_COVERAGE) && !defined(VSFM_DISABLE_PHASE_TRANSFER)
+    bool HasSharedPhase() const { return mSharedPhase >= 0 && mSharedBody && !mResolvedEnd; }
+    void RequestPhase(vsfm::frame_coverage::Table& table, CPoint p) const;
+    void OfferPhase(vsfm::frame_coverage::Table& table) const;
+#endif
     bool CreateWidenedRegion(int borderX, int borderY);
 
 #ifdef _VSMOD
     bool CreateBorderRegions(const MOD_BORDERS& borders, double x, double y, double scale);
 #endif
     void DeleteOutlines();
+#ifdef __EMSCRIPTEN__
+    // Only the PaintNoted owner can borrow its own completed words.
+    // Helpers have separate TLS and all words live until the join.
+    struct WebBlurRun
+    {
+        inline static thread_local WebBlurRun* active = nullptr;
+        WebBlurRun* outer = active;
+        const Rasterizer* target = nullptr;
+        const Rasterizer* source = nullptr;
+        int x = 0, y = 0;
+        double gx = 0, gy = 0;
+        WebBlurRun() { active = this; }
+        ~WebBlurRun() { active = outer; }
+    };
+#endif
     // fine: soft edges are kept finer than the overlay's levels too (\dither)
-    bool Rasterize(int xsub, int ysub, double fBlur, double beReach, double fGaussianBlurX, double fGaussianBlurY, bool fine = false, int stampLimit = 0, bool deferBlur = false);
+    // rows, if present, is in screen coordinates and ysub is the full position in eighths.
+    bool Rasterize(int xsub, int ysub, double fBlur, double beReach, double fGaussianBlurX, double fGaussianBlurY,
+                   bool fine = false, int stampLimit = 0, bool deferBlur = false, const RECT* rows = nullptr,
+                   bool deferRim = false, bool flatGroup = false);
     // the column of its bitmap that \kf has come to when t (0..1) of the word is sung: it goes over the letters alone, not
     // over the room beside them that the border, the blur, the lens and the moves take. From Masaiki's fork of VSFilterMod,
     // b65ef900
@@ -478,7 +564,12 @@ public:
     float CoverageAt(double u, double v, int ax, int ay, bool border) const;
     // the coverage painted (kCovered: full; two bytes a pixel, the second with the border), its size, and where Draw
     // puts its top left pixel for the body drawn at (ax, ay) (1/8 pixels); NULL when nothing is painted
-    const BYTE* Coverage(int ax, int ay, int& w, int& h, int& x, int& y) const;
+#if defined(VMOD_NATIVE_REGION) || defined(_M_X64)
+    bool FullBody(int x, int y, int w, int h) const { return mSolid.covers(x,y,w,h); }
+#endif
+    // Only the solid group compositor can borrow an incomplete body.
+    const vsfm::RimRow* FlatRows() const { return mRim && mRim->bodyOnly ? RimRows() : nullptr; }
+    const BYTE* Coverage(int ax, int ay, int& w, int& h, int& x, int& y, bool readFlatRows = false) const;
     // the same without the lens and the moves of its camera, where the word has it so (Softens)
     const BYTE* CardCoverage(int ax, int ay, int& w, int& h, int& x, int& y) const;
     // Whether what is on the word goes through a lens or moves while the shutter is open. Soften does that to n planes of

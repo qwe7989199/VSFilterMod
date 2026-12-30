@@ -24,6 +24,56 @@ void DrawParticles(SubPicDesc& spd, CRect& bbox, const ParticleImage* images, si
 void DrawSolidRun(SubPicDesc& spd, CRect& bbox, const SolidBody* bodies, size_t count);
 #endif
 
+#if defined(_M_X64) && !defined(VMOD_CSRI) && !defined(__EMSCRIPTEN__) && !defined(VSFM_DISABLE_PLAIN_BATCH)
+#define VSFM_PLAIN_BATCH
+#include <memory>
+// Borrow only the word's own coverage, never a PieceDraw temporary.
+// One queue per ordered draw walk. Workers only see its immutable rows.
+class PlainBatch
+{
+    static thread_local PlainBatch* active;
+    struct Piece
+    {
+        const BYTE* mask;
+        const BYTE* coverage;
+        DWORD* dst;
+        int top, w, h, step, split;
+        DWORD first, second;
+        bool body;
+        const vsfm::RimRow* rim;
+        int origin;
+    };
+    // Long runs can follow a large background and many contours. Keep
+    // the original stack budget and grow only when the next piece arrives.
+#ifdef VSFM_DISABLE_MEDIUM_RUNS
+    enum { Inline = 128, Limit = Inline, SolidLimit = 32 };
+#else
+    enum { Inline = 192, Limit = 1536, SolidLimit = 1024 };
+#endif
+    Piece local[Inline];
+    std::unique_ptr<Piece[]> overflow;
+    Piece* pieces = local;
+    int capacity = Inline;
+    Piece& Append();
+    const SubPicDesc& frame;
+    int count = 0, top, bottom = 0;
+    long long pixels = 0;
+    void Rows(int first, int last) const;
+public:
+    PlainBatch(const SubPicDesc& spd, bool enable);
+    ~PlainBatch();
+    PlainBatch(const PlainBatch&) = delete;
+    PlainBatch& operator=(const PlainBatch&) = delete;
+    static PlainBatch* Current() { return active; }
+    static void BeforeWrite(const BYTE* mask, bool parallel = false);
+    bool Add(const RasterizerNfo& info, const BYTE* mask, bool body, DWORD first, DWORD second,
+             const vsfm::RimRow* rim, bool full);
+    bool Solids(const SubPicDesc& spd, CRect& box, const SolidBody* bodies, size_t n);
+    void Flush(bool parallel = true);
+    void Finish();
+};
+#endif
+
 #if defined(__EMSCRIPTEN__) || (defined(VMOD_CSRI) && defined(_M_X64))
 #define VMOD_PLAIN_BATCH
 // Batch consecutive plain pieces of the same frame. Each strip replays
@@ -42,9 +92,14 @@ class PlainBatch
         const BYTE* coverage;
         DWORD* dst;
         int pitch, step;
+        const vsfm::RimRow* rim;
+        int origin;
     };
 #ifdef __EMSCRIPTEN__
-    static constexpr int Limit = 128;
+    static constexpr int CacheLimit = 256;
+#endif
+#if defined(__EMSCRIPTEN__) || defined(VMOD_NATIVE_REGION)
+    static constexpr int Limit = 1536;
 #else
     static constexpr int Limit = 768;
 #endif
@@ -53,16 +108,27 @@ class PlainBatch
     int64_t pixels = 0;
     inline static thread_local PlainBatch* active = nullptr;
 #ifdef __EMSCRIPTEN__
-    template<bool Packed=false>
-#endif
+    template<bool Packed=false, bool Strip=false>
+    void Rows(int first, int last, int from=0, int until=INT_MAX, DWORD* strip=nullptr) const;
+#else
     void Rows(int first, int last, int from=0, int until=INT_MAX) const;
+#endif
 #ifdef __EMSCRIPTEN__
     bool Reuse(int packedHeight=0) const;
+    SubPicDesc::Packed* packedTarget = nullptr;
     bool pristine = true;
+    bool SolidBase(int w, int h) const;
+    bool Atlas(DWORD* frame, int w, int h, DWORD base) const;
+    bool Tiles(DWORD* frame, int w, int h, DWORD base) const;
     bool Pack(const SubPicDesc& spd, CRect box);
     bool Masks(DWORD* out, int w, int h) const;
 #else
+#ifdef VMOD_NATIVE_REGION
+    SubPicDesc::RegionPass* region = nullptr;
+    bool pristine = true;
+#endif
     vmod::FrameBackup* backup = nullptr;
+    const void* surface = nullptr;
 #endif
     void Clear();
 public:
@@ -79,7 +145,12 @@ public:
     static PlainBatch* Current() { return active; }
     static void BeforeWrite();
     bool Pending() const { return count!=0; }
-    bool Add(const RasterizerNfo& info, bool body, DWORD first, DWORD second, uint64_t* id);
+#ifdef VMOD_NATIVE_REGION
+    bool Solids(const SubPicDesc& spd, CRect& box, const SolidBody* bodies, size_t n);
+    void FinishRegion(const SubPicDesc& spd, const CRect& box);
+#endif
+    bool Add(const RasterizerNfo& info, bool body, DWORD first, DWORD second, uint64_t* id, bool full,
+             const vsfm::RimRow* rim);
     void Flush();
 #ifdef __EMSCRIPTEN__
     void Finish(const SubPicDesc* spd=nullptr, const CRect* box=nullptr);
@@ -445,6 +516,10 @@ public:
     }
     DWORD getcolor2(int x, int y) { return getcolor1(x, y); }
 };
+#endif
+
+#ifdef VMOD_NATIVE_REGION
+bool DrawUnderlayGradient(const RasterizerNfo& info, COverlayGetter& color, SubPicDesc::RegionPass& pass);
 #endif
 
 #if defined(VMOD_CSRI) && defined(_M_X64)

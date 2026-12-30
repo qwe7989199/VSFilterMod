@@ -11,6 +11,20 @@
 
 namespace vmod {
 
+#ifdef VMOD_VULKAN
+struct EdgeBatch
+{
+    unsigned tiles, words;
+    // Number of active 32x16 groups after packing each prefix of passes.
+    enum { Period = 8, MaxSteps = 256 };
+    unsigned active[MaxSteps / Period] = {};
+    std::function<void(uint32_t*)> pack;
+    std::function<void(const uint32_t*)> unpack;
+    // Only valid for this synchronous call, like pack and unpack.
+    bool* contended = nullptr;
+};
+#endif
+
 // The renderer lends its selected coverage plane only for this call.
 // All offsets used by the device are in 32-bit words, not bytes.
 struct Job
@@ -23,6 +37,10 @@ struct Job
     const int *from, *to;
     // Neighbour weight in 256ths for the fractional part of \be.
     int side = 0;
+    int edgeWorkers = 0; // available vectorized CPU tile jobs
+#ifdef VMOD_VULKAN
+    const EdgeBatch* batch=nullptr;
+#endif
     bool edgeBlur() const { return edges || side; }
     int passCount() const { return edgeBlur() ? edges + (side ? 2 : 0) : 2; }
 };
@@ -31,6 +49,9 @@ struct Pass
 {
     uint32_t w, h, src, dst, operation, radius, loss, fine;
     float scale;
+    // Vulkan uses bit 1 of fine for two coverage samples per word.
+    // This is independent of bit 0 (the optional high-precision plane).
+    bool packed() const { return (fine & 2u) != 0; }
 };
 
 class Device
@@ -39,6 +60,7 @@ public:
     virtual ~Device() = default;
     virtual const char* name() const = 0;
 #ifdef VMOD_VULKAN
+    virtual bool integrated() const = 0;
     virtual bool supportsNoise() const = 0;
     // The result stays in the host mapping while NoisePixels holds busy.
     virtual const uint32_t* runNoise(const void* field, size_t words, const Pass& pass) = 0;
@@ -46,9 +68,15 @@ public:
 #ifdef VMOD_PARTICLES
     virtual bool supportsParticles() const = 0;
     virtual bool mapParticles(vsfm::particles::Packet&, size_t bytes) = 0;
+#ifndef __EMSCRIPTEN__
+    virtual bool mapParticleSurface(const vsfm::particles::Config&, vsfm::particles::Packet&) = 0;
+#endif
     virtual bool particles(const vsfm::particles::Config&, vsfm::particles::Packet&, bool background,
                            const std::function<void()>& preserve) = 0;
 #endif
+    // The renderer owns the device lock until unpacking finishes. Let it
+    // fill the staging buffer and read the result at the same address.
+    virtual uint32_t* mapCoverage(size_t words) = 0;
     // The input is followed by the Gaussian weights. Only a successful
     // readback may change what is painted by the shared CPU renderer.
     virtual bool run(uint32_t* data, size_t words, const Pass* passes, int count) = 0;
@@ -63,12 +91,18 @@ uint32_t gpuPasses(const Gpu* gpu);
 uint32_t gpuFallbacks(const Gpu* gpu);
 Gpu* currentGpu();
 bool accelerate(const Job& job);
+#ifdef VMOD_VULKAN
+bool preferStrips(int passes, int workers);
+#endif
 #ifdef VMOD_WEB_HELPERS
 bool canPaintOnWorkers(double edgeStrength);
 #endif
 #ifdef VMOD_PARTICLES
 int particleMode();
 bool mapParticles(vsfm::particles::Packet&, size_t bytes);
+#ifndef __EMSCRIPTEN__
+bool mapParticleSurface(const vsfm::particles::Config&, vsfm::particles::Packet&);
+#endif
 bool runParticles(const vsfm::particles::Config&, vsfm::particles::Packet&,
                   const std::function<void()>& preserve);
 void rejectParticles(bool lost=false);
@@ -97,7 +131,7 @@ public:
     ~NoisePixels();
     NoisePixels(const NoisePixels&) = delete;
     NoisePixels& operator=(const NoisePixels&) = delete;
-    const uint32_t* draw(const NoiseJob& job, const unsigned char* coverage, ptrdiff_t stride);
+    const uint32_t* draw(const NoiseJob& job, const unsigned char* coverage, ptrdiff_t stride, bool vectorCPU);
 };
 #endif
 

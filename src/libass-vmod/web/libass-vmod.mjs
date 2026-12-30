@@ -241,7 +241,7 @@ class Renderer {
     const masks = presenter?.layers && premultiplied && !copy;
     const run = masks ? (m.vmodGpu?.renderPresent ?? m._vmod_render_present)
       : (m.vmodGpu?.renderRegion ?? m._vmod_render_region);
-    const code = run(ctx, timeMs, width, height, premultiplied ? 2 : 0,
+    const code = run(ctx, timeMs, width, height, masks && presenter.webgpu ? 6 : premultiplied ? 2 : 0,
       this.scratch, this.scratch + 16, this.scratch + 20);
     const finish = status => {
       this.check(status);

@@ -12,7 +12,7 @@
 #include <intrin.h>
 #ifndef VMOD_SIMDE
 #include <immintrin.h>
-#include "SeparableFilter.h"
+#include "CpuAvx2.h"
 #endif
 #endif
 

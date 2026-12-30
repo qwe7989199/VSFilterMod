@@ -1,0 +1,69 @@
+r"""Animated rectangles must match a fresh parse at every requested time.
+
+Set VSFILTERMOD_DLL to the candidate and run python -B tests/t_clip_replay.py.
+Use /DVSFM_DISABLE_CLIP_REPLAY to build the dispatcher's fallback.
+"""
+import numpy as np
+from csri import Dll
+from head import head
+
+
+SIZE = (540, 300)
+STATIC = r'\an5\fs152\1c&HFEC654&\pos(270,145)'
+BASE = r'\clip(0,70,141,214)'
+CURVE = r'\~vmoe~curve(p<0.5?4*p^3:1-4*(1-p)^3)'
+ONE = rf'\t(110,1530,\clip(8,15,531,269){CURVE})'
+FOUR = (rf'\t(0,470,\clip(0,70,534,214){CURVE})'
+        rf'\t(470,850,\clip(0,28,534,245){CURVE})'
+        rf'\t(1920,2230,\clip(0,70,534,214){CURVE})'
+        rf'\t(2230,2750,\clip(0,70,141,214){CURVE})')
+MOVE = r'\an7\fs136\fad(110,0)\move(5,30,116,85,0,1800)\~vmoe~curve(1-(1-p)^4)'
+CASES = [
+    ('single', STATIC + BASE + ONE, 'WEFT'),
+    ('four steps', STATIC + BASE + FOUR, 'WEFT'),
+    ('coincident endpoints', STATIC + BASE + r'\t(700,700,\clip(33,20,505,279)\~vmoe~curve(p^2))', 'EDGE'),
+    ('coincident spans', STATIC + BASE + r'\t(0,1800,\clip(15,40,450,230)\~vmoe~curve(p^3))'
+     r'\t(0,1800,2,\iclip(130,17,310,205))', 'EDGE'),
+    ('implicit duration', STATIC + r'\t(\~vmoe~curve(1-p)\clip(30,55,140,215))', 'EDGE'),
+    ('live time', STATIC + BASE + r'\t(180,620,\clip(0,15,540,270)\~vmoe~curve(0.4*p+0.6*t/dur))', 'WEFT'),
+    ('move and clip', MOVE + BASE + ONE + r'\1c&H2AF4CF&\1a&H39&', 'EDGE'),
+    ('moving outline', MOVE + r'\bord8\1a&HFF&' + BASE + FOUR + r'\3c&H7744FA&', 'EDGE'),
+    ('real HTML', STATIC + BASE + FOUR, '<font color="#0088CC">WEFT</font>'),
+    ('other transform', STATIC + BASE + ONE + r'\t(0,1300,\frz27)', 'WEFT'),
+    ('paint and clip', STATIC + BASE + r'\t(0,1200,\clip(0,44,520,201)\1c&H00BEEF&' + CURVE + ')', 'WEFT'),
+    ('later static clip', STATIC + BASE + FOUR + r'\clip(115,10,421,222)', 'EDGE'),
+    ('script curve', STATIC + BASE + r'\t(0,2100,\clip(0,10,540,266)\~my~pow(3))', 'WEFT'),
+]
+
+TIMES = (1.25, 1.47, 1.70, 1.85, 2.60, 3.23, 3.75, 1.0, 1.699, 2.21, 1.70, 1.70, 4.31)
+DECL = 'vmoe tag my~pow: on curve; a = 2 in 0.1..10\nvmoe formula my~pow: out = p ^ a\n'
+dll = Dll()
+tested = 0
+for name, tags, body in CASES:
+    event = 'Dialogue: 0,0:00:01.00,0:00:05.00,Bare,,0,0,0,,{' + tags + '}' + body + '\n'
+    data = (head(*SIZE, DECL if name == 'script curve' else '') + event).encode('utf-8-sig')
+    for w, h in (SIZE, (783, 449)):
+        reused = dll.open(data, w=w, h=h)
+        first = None
+        changed = False
+        try:
+            for t in TIMES:
+                fresh = dll.open(data, w=w, h=h)
+                try:
+                    expected = fresh.draw(t)
+                finally:
+                    fresh.close()
+                got = reused.draw(t)
+                if not np.array_equal(got, expected):
+                    y, x, channel = np.argwhere(got != expected)[0]
+                    raise AssertionError((name, w, h, t, x, y, channel, got[y, x], expected[y, x]))
+                if first is None:
+                    first = got
+                elif not changed:
+                    changed = not np.array_equal(got, first)
+                tested += 1
+            if name in ('single', 'four steps', 'move and clip', 'live time') and not changed:
+                raise AssertionError((name, 'expected visible animation'))
+        finally:
+            reused.close()
+print('matching fresh parses', tested)

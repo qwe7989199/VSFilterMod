@@ -147,22 +147,23 @@ int main()
         unsigned char types[11]{};
         Point path[11]{};
         path[2].x=2;
-        Buffer in(100,{123,456}), out;
+        Buffer in(100,{123,456});
+        std::shared_ptr<const Buffer> out;
         bool admit=false;
-        auto find = [&]() { return memo.Find(types,path,11,out,admit); };
+        auto find = [&]() { out=memo.Find(types,path,11,admit); return bool(out); };
         if(find() || admit || find() || !admit) return 2;
         memo.Keep(types,path,11,in);
-        if(!find() || out!=in) return 3;
-        out.clear();
+        if(!find() || *out!=in) return 3;
+        out.reset();
         // Same length, sampled points and bounding box. The different
         // control point or opcode must still cause a full scan.
         path[3].x=1;
-        if(find() || !out.empty()) return 4;
+        if(find() || out) return 4;
         path[3].x=0;
         types[6]=2;
-        if(find() || !out.empty()) return 5;
+        if(find() || out) return 5;
         types[6]=0;
-        if(!find() || out!=in) return 6;
+        if(!find() || *out!=in) return 6;
     }
     // Exercise aligned neighbouring spans at both signed lookup limits,
     // one step outside, and where the two centres can just touch an end.

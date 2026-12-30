@@ -4,7 +4,7 @@ import { bitmapPresenter } from './bitmap.mjs';
 
 let renderer, canvas, displayed, bitmap;
 function invalidateCanvas() { displayed = null; }
-function presentation() { return !canvas ? null : bitmap?.gl ? 'webgl2' : '2d'; }
+function presentation() { return !canvas ? null : bitmap?.webgpu ? 'webgpu' : bitmap?.gl ? 'webgl2' : '2d'; }
 
 function prepareParticles() {
   // A single event can contribute at most one body and one shadow.
@@ -90,7 +90,9 @@ async function dispatch({ id, action, args }) {
         break;
       }
       case 'canvas': {
-        const next = args[0] && args[1] ? bitmapPresenter(args[0]) : null;
+        const next = !args[0] || !args[1] ? null : args[1] === 'webgpu'
+          ? await (await import('./canvas-gpu.mjs')).gpuCanvas(args[0])
+          : bitmapPresenter(args[0]);
         if (args[0] !== null && !next && !args[0].getContext('2d', { willReadFrequently: true }))
           throw new Error('A 2D canvas is required');
         bitmap?.release();
@@ -114,7 +116,7 @@ async function dispatch({ id, action, args }) {
         const repeat = display && method === 'renderRegion' && previous &&
           previous.width === width && previous.height === height && Number.isFinite(time) &&
           renderer.m._vmod_can_repeat_region(renderer.ctx, time);
-        if (display && bitmap?.gl) {
+        if (display && (bitmap?.gl || bitmap?.webgpu)) {
           options.premultiplied = true;
           if (method === 'renderRegion') renderer.m.vmodPresenter = bitmap;
           bitmap.packet = 0;

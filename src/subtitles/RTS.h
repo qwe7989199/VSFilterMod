@@ -134,7 +134,8 @@ public:
     {
         return m_motionDirty || (m_p.x & 7) != (p.x & 7) || (m_p.y & 7) != (p.y & 7);
     }
-    void PaintApart(CPoint p, CPoint org, bool full);
+    bool NeedsPaint(CPoint p, const RECT* rows) const { return NeedsRasterize(p) || !CoversRows(p.y, rows); }
+    void PaintApart(CPoint p, CPoint org, bool full, const RECT* rows = nullptr, bool flatGroup = false);
 #ifdef _VSMOD
     // \3d: the frame's camera the word is seen through (-1: drawn flat), where its line puts the word's body and where
     // the word was first painted (1/8 pixels). The word is seen at its body's place; a shadow moves it on screen.
@@ -383,6 +384,7 @@ public:
             CStringW tags;
             int channel; // -1: parse as usual, 0..3: colour, 4..7: alpha
             DWORD target;
+            bool curve; // evaluate the inline curve for this step at the current time
         };
         COLORREF colors[4];
         BYTE alpha[4];
@@ -390,11 +392,14 @@ public:
         std::vector<Step> steps;
         ClipEdges clip;
         bool updateClip = false, invert = false;
+        bool clipOnly = false; // retain the final static colours, even ones after the last transform
     };
     std::unique_ptr<Repaint> m_repaint;
-    // For simple vector drawings only: an interval in which no transform
-    // changes the layout or paint. Move and fade are still evaluated live.
+    // The interval where no transform changes layout or paint.
+    // A block outside the plain drawing set needs a separate check.
     int stableFrom = 0, stableUntil = INT_MAX;
+    bool checkLayout = false;
+    signed char centreSide = 0; // 0: no rounding check, +/-1: side of the last centred move
     void NoteTransform(int time, int start, int end)
     {
         if(stableUntil < 0) return;
