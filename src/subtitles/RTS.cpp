@@ -1128,6 +1128,16 @@ void CWord::PaintApart(CPoint p, CPoint org, bool full, const RECT* rows, bool f
     }
 
     m_motionDirty = false;
+#if defined(__EMSCRIPTEN__) && defined(VMOD_ACCEL)
+    // Interrupted renders must revisit an unfinished word on the next
+    // frame, even when its fractional placement has not changed.
+    if(auto* run=WebBlurRun::active; run && run->target==this && !run->pending.empty() &&
+       run->pending.back().pixels==mpOverlayBuffer)
+    {
+        m_motionDirty=true;
+        run->pending.back().dirty=&m_motionDirty;
+    }
+#endif
     m_p = p;
 }
 
@@ -1297,6 +1307,9 @@ static void PaintNoted(std::vector<WordPaint>& notes)
     else
 #endif
         vsfm::ParallelFor((int)count,paint);
+#endif
+#if defined(__EMSCRIPTEN__) && defined(VMOD_ACCEL)
+    blur.Flush();
 #endif
     notes.clear();
 }
@@ -4864,6 +4877,60 @@ static bool Repaintable(const SSATagBlock& block)
     return animated || fields != 0;
 }
 
+// A fixed Gaussian and an animated opacity can share the same coverage.
+// Keep only a single explicit global alpha pulse. ReadCurve and ParseSSATag
+// still evaluate the transform from its original channels on every seek.
+static bool PulseReplayable(const SSATagBlock& block)
+{
+    bool afterMove = false, way = false, alpha = false, pulse = false, blur = false;
+    for(const SSATagSplit& tag : block.tags)
+    {
+        if(tag.made || tag.preset) return false;
+        if(tag.id == Tag_curve)
+        {
+            if(!afterMove || !tag.full || tag.curve.IsEmpty()) return false;
+            afterMove = false;
+            continue;
+        }
+        if(tag.full || (pulse && tag.id != Tag_blur)) return false;
+        afterMove = tag.id == Tag_move;
+        switch(tag.id)
+        {
+        case Tag_move: case Tag_pos:
+            if(way || (afterMove ? tag.params.size()!=4 && tag.params.size()!=6 : tag.params.size()!=2))
+                return false;
+            way = true;
+            break;
+        case Tag_an: case Tag_fs: case Tag_fn: case Tag_p: case Tag_c: case Tag_1c:
+            if(tag.params.size()!=1 || tag.params[0].IsEmpty()) return false;
+            break;
+        case Tag_blur:
+            if(blur || tag.params.size()!=1 || tag.params[0].IsEmpty()) return false;
+            blur = true;
+            break;
+        case Tag_alpha:
+            if(alpha || tag.params.size()!=1 || tag.params[0].IsEmpty()) return false;
+            alpha = true;
+            break;
+        case Tag_t:
+        {
+            if(!way || !alpha || !tag.tilde || tag.params.empty() || tag.params.size()>4) return false;
+            const auto inner = GetSSATagBlock(tag.params.back());
+            if(inner->tags.size()!=2) return false;
+            const auto& a = inner->tags.front();
+            const auto& f = inner->tags.back();
+            if(a.id!=Tag_alpha || a.made || a.preset || a.full || a.params.size()!=1 ||
+               a.params[0].IsEmpty() || f.id!=Tag_curve || f.made || f.preset || !f.full ||
+               f.curve.IsEmpty()) return false;
+            pulse = true;
+            break;
+        }
+        default: return false;
+        }
+    }
+    return pulse && blur;
+}
+
 #ifndef VSFM_DISABLE_CLIP_REPLAY
 // A narrower kind of repaint. Every transform changes one rectangle,
 // optionally following its own inline curve. A move or fade retains its
@@ -6763,6 +6830,11 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
             {
                 if(Repaintable(*block))
                     sub->m_repaint.reset(new CSubtitle::Repaint());
+                else if(PulseReplayable(*block))
+                {
+                    sub->m_repaint.reset(new CSubtitle::Repaint());
+                    sub->m_repaint->pulse = true;
+                }
 #ifndef VSFM_DISABLE_CLIP_REPLAY
                 else if(ClipReplayable(*block))
                 {
@@ -6801,7 +6873,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                     if(field.params[0].IsEmpty()) channel = -1;
                     if(channel >= 0) target = wcstol(field.params[0], NULL, 16);
                 }
-                r.steps.push_back({m_animStart, m_animEnd, m_animAccel, p, channel, target, r.clipOnly && tag.tilde});
+                r.steps.push_back({m_animStart, m_animEnd, m_animAccel, p, channel, target, (r.clipOnly || r.pulse) && tag.tilde});
             }
 #endif
 #ifdef _VSMOD
@@ -7876,6 +7948,8 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry)
             {
                 memcpy(st.colors, base.colors, sizeof(st.colors));
                 memcpy(st.alpha, base.alpha, sizeof(st.alpha));
+                if(base.pulse)
+                    st.mod_grad.borderAlpha = sub->m_layerAlpha = base.alpha[0];
             }
             if(base.updateClip)
             {
@@ -8210,13 +8284,19 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry)
            sub->GetHead()->GetHead()->m_style.borderStyle != 0 || !GetAt(entry).effect.IsEmpty() ||
            str.IsEmpty() || str[0] != '{' || str.Find(L'{', 1) >= 0 || str.Find(L'<', textAt) >= 0)
             sub->m_repaint.reset();
-        else if(clipOnly)
+        else if(clipOnly || sub->m_repaint->pulse)
         {
             const Effect* way = sub->m_effects[EF_MOVE];
             const int align = sub->m_scrAlignment, above = sub->m_relativeTo == 1 ? m_vidrect.top : 0;
             // A curve may cross y=0 even when its endpoints do not. Keep
             // the odd-height centre rounding of a freshly placed word.
-            if(sub->m_fMade || sub->m_f3d || sub->m_layers || sub->m_pClipper ||
+            const STSStyle& st = sub->GetHead()->GetHead()->m_style;
+            const MOD_GRADIENT& g = st.mod_grad;
+            const bool unsuitable = sub->m_repaint->pulse &&
+                (!way || sub->m_stagger || st.shadowDepthX || st.shadowDepthY ||
+                 st.outlineWidthX || st.outlineWidthY || st.mod_blendMode != BLEND_NORMAL ||
+                 g.mode[0] || g.mode[1] || g.mode[2] || g.mode[3] || g.maskOn || g.borders || g.made);
+            if(unsuitable || sub->m_fMade || sub->m_f3d || sub->m_layers || sub->m_pClipper ||
                (way && (sub->m_rect.Height() & 1) && align >= 4 && align <= 6 &&
                 (way->curve || (min(way->param[2], way->param[4]) + above <= 1 &&
                                 max(way->param[2], way->param[4]) + above >= -1))))
@@ -8554,11 +8634,20 @@ static DWORD BodyColor(DWORD rgb, DWORD transparency, int fade)
 
 // Only the first walk uses the parser. Subsequent frames with a constant
 // motion field can prepare the cached words independently on pool threads.
+static CPoint BodyPoint(const CSubtitle* sub, int time, int delay, double start)
+{
+    const Effect& e = *sub->m_effects[EF_MOVE];
+    if(!e.curve) return MovePoint(e, time, delay);
+    int x, y;
+    WayOf(sub, EF_MOVE, delay, start).At(time, x, y);
+    return CPoint(x, y);
+}
+
 struct SolidMove
 {
     CSubtitle* sub;
     SolidBody* body;
-    int time, delay;
+    int time, delay, start;
 
     void Paint(const CRect& screen) const
     {
@@ -8594,7 +8683,7 @@ struct SolidMove
                           simple ? delay - f->t[2] : f->t[2], simple ? delay : f->t[3]);
         }
         body->color = BodyColor(rgb, transparency, fade);
-        body->at = MovePoint(*sub->m_effects[EF_MOVE], time, delay) + sub->m_bodyOffset;
+        body->at = BodyPoint(sub, time, delay, start) + sub->m_bodyOffset;
         body->clip = CRect(sub->m_clip) & screen;
         body->word = word;
         word->PaintApart(body->at, CPoint(0,0), false);
@@ -8603,7 +8692,7 @@ struct SolidMove
 
 // Schedule exactly the body PaintBody would paint. Shadow, outline, masks,
 // karaoke, made layers and non-normal blends stay on the ordinary path.
-static bool NoteSolidBody(CSubtitle* s, int time, int delay, int alpha, CPoint org, CPoint org2,
+static bool NoteSolidBody(CSubtitle* s, int time, int delay, int now, int alpha, CPoint org, CPoint org2,
                           const CRect& r, const CRect& clip, SolidBody& body)
 {
     if(!s->m_effects[EF_MOVE] || s->m_clipInverse || s->m_pClipper ||
@@ -8613,6 +8702,13 @@ static bool NoteSolidBody(CSubtitle* s, int time, int delay, int alpha, CPoint o
     CWord* w = line->GetHead();
     const STSStyle& st = w->m_style;
     const MOD_GRADIENT& g = st.mod_grad;
+#ifdef __EMSCRIPTEN__
+    // A long strip benefits from the normal phase and row caches.
+    // Reserve this shortcut for compact moving masks.
+    if(r.Width()>128*8 || r.Height()>128*8 || int64_t(r.Width())*r.Height()>2048*64 ||
+       st.fBlur || st.fGaussianBlurX || st.fGaussianBlurY || s->m_fAnimated ||
+       st.fontAngleZ || st.fontAngleX || st.fontAngleY) return false;
+#endif
     if(w->m_fLineBreak || w->m_fNoted || w->m_ktype || time < w->m_kstart ||
        st.shadowDepthX || st.shadowDepthY || st.outlineWidthX || st.outlineWidthY || st.borderStyle ||
        st.mod_blendMode != BLEND_NORMAL || st.mod_jitter.enabled || g.dither || g.maskOn || g.borders ||
@@ -8629,7 +8725,8 @@ static bool NoteSolidBody(CSubtitle* s, int time, int delay, int alpha, CPoint o
     const Effect* move = s->m_effects[EF_MOVE];
     const Effect* fade = s->m_effects[EF_FADE];
     // An odd centred width can round differently when crossing x = 0.
-    s->m_solidMove = (align != 2 || !(r.Width() & 1)) && !move->curve && !move->param[0] && (!fade || !fade->curve) &&
+    s->m_solidMove = (align != 2 || !(r.Width() & 1)) && !move->param[0] &&
+                     (!move->curve || (align==1 && s->m_scrAlignment==7 && !s->m_repaint)) && (!fade || !fade->curve) &&
                      !s->m_effects[EF_ORG] && !s->m_effects[EF_SCROLL] && !s->m_effects[EF_BANNER] &&
                      !s->m_effects[EF_VECTCLP] && !w->m_kstart && !s->m_fShaken && (!s->m_fAnimated || s->m_repaint);
     if(s->m_solidMove && s->m_repaint)
@@ -8640,7 +8737,7 @@ static bool NoteSolidBody(CSubtitle* s, int time, int delay, int alpha, CPoint o
             if(step.channel < 0 || !(step.accel > 0) || step.start < 0 || (step.end && step.end <= step.start))
                 s->m_solidMove = false;
     }
-    if(s->m_solidMove) s->m_bodyOffset = CPoint(at - MovePoint(*move, time, delay));
+    if(s->m_solidMove) s->m_bodyOffset = CPoint(at - BodyPoint(s, time, delay, double(now) - time));
     return true;
 }
 
@@ -9228,7 +9325,11 @@ void FrameDraw::Draw()
     // drawing cache also works on one thread, without native AVX2.
     const bool nativeBatch = vsfm::CpuCount() > 1 && vsfm::HasAVX2();
 #ifdef __wasm_simd128__
-    const bool canBatch = drawings >= 128;
+    // Many ordinary, moving vector paths have no animated transform and
+    // therefore cannot use the dynamic particle parser. They can still
+    // borrow masks until the ordered WebGPU overlay pass ends.
+    const bool canBatch = drawings >= 128 ||
+        (spd.packed && spd.packed->atlas && !mixed && subs.size()<=4096);
 #else
     const bool canBatch = nativeBatch;
 #endif
@@ -9247,7 +9348,11 @@ void FrameDraw::Draw()
         // Leave the ordered draw pass unchanged, including partial fallback.
         while(firstWord < subs.size() && ((dynamic && dynamic->Ready(firstWord)) ||
               (mixed && mixed->images[firstWord].src))) ++firstWord;
+#ifdef __EMSCRIPTEN__
+        if(!dynamic && !mixed && !tags && spd.packed && spd.packed->atlas && subs.size()<=4096)
+#else
         if(nativeBatch && firstWord < subs.size())
+#endif
         {
             bodies.resize(subs.size());
             notes.reserve(subs.size()-firstWord);
@@ -9269,17 +9374,21 @@ void FrameDraw::Draw()
         {
             const int entry = subs[i].idx, start = rts.TranslateStart(entry, fps), time = t - start;
             CSubtitle* old;
-            // A staggered word needs GetSubtitle to advance each letter.
-            // It may already have a cached move from an ungrouped frame.
+            // Do not skip StaggerAt on newly batched curves or atlas words.
+            // Keep native non-curve replay compatible with the legacy filter.
             if(time >= 0 && rts.m_subtitleCache.Lookup(entry, old) && old->m_solidMove &&
-               (!mattes || !old->m_stagger) &&
+#ifdef __EMSCRIPTEN__
+               !old->m_stagger &&
+#else
+               (!old->m_stagger || (!mattes && !old->m_effects[EF_MOVE]->curve)) &&
+#endif
 #if VSFM_LINE_MOTION
                (old->blur.mode == CSubtitle::LineBlur::Off ||
                 (old->blur.cachedFps == fps && time >= old->blur.from && time <= old->blur.until)) &&
 #endif
                old->GetHead()->GetHead()->HasPaintedPath())
             {
-                moves.push_back({old, &bodies[i], time, rts.TranslateEnd(entry,fps)-start});
+                moves.push_back({old, &bodies[i], time, rts.TranslateEnd(entry,fps)-start, start});
                 continue;
             }
         }
@@ -9434,7 +9543,7 @@ void FrameDraw::Draw()
 #ifdef VMOD_PLAIN_BATCH
             if(auto* batch = PlainBatch::Current())
             {
-#if defined(VMOD_NATIVE_REGION) && !defined(VSFM_DISABLE_SOLID_JOIN)
+#if (defined(VMOD_NATIVE_REGION) || defined(__EMSCRIPTEN__)) && !defined(VSFM_DISABLE_SOLID_JOIN)
                 if(!mattes && batch->Solids(spd,box,&bodies[i],end-i))
                 {
                     i = end-1;
@@ -9517,7 +9626,7 @@ void FrameDraw::DrawLine(size_t i, std::vector<WordPaint>* notes)
 #endif
         const bool solid = !bodies.empty() && (!tags || !s->m_stagger) &&
             d.nclips == 1 && !d.mask && !d.maskAt.enable && !d.maskAt.feather &&
-            NoteSolidBody(s,rts.m_time,rts.m_delay,d.alpha,d.org,d.turn,CRect(d.top,s->m_rect.Size()),
+            NoteSolidBody(s,rts.m_time,rts.m_delay,rts.m_absTime,d.alpha,d.org,d.turn,CRect(d.top,s->m_rect.Size()),
                           d.clips[0] & CRect(0,0,spd.w,spd.h),bodies[i]);
         if(!solid) PaintWords(d);
 #if (defined(_M_X64) || defined(__wasm_simd128__)) && defined(_VSMOD) && !defined(VSFM_DISABLE_CLIP_ROWS)

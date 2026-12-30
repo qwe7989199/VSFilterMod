@@ -92,8 +92,9 @@ fn expandBytes(v: u32) -> vec4<u32> {
   return (vec4<u32>(v) >> vec4<u32>(0u,8u,16u,24u)) & vec4<u32>(255u);
 }
 
-fn blurRow4(x: u32, i: u32, pitch: u32) {
-  let weights = pitch*p.h;
+fn blurRow4(x: u32, index: u32, pitch: u32) {
+  let weights = p.src + pitch*p.h;
+  let i = p.src + index;
   var l = expandBytes(plane[i]);
   var r = l;
   var s = l;
@@ -116,8 +117,8 @@ fn blurRow4(x: u32, i: u32, pitch: u32) {
   // The horizontal result is at most 255*64. Keep the same round()
   // and exact integer representation as the scalar WebGPU path.
   let v = vec4<u32>(round(vec4<f32>(s)*p.factor));
-  plane[p.dst+2u*i] = v.x | (v.y<<16u);
-  plane[p.dst+2u*i+1u] = v.z | (v.w<<16u);
+  plane[p.dst+2u*index] = v.x | (v.y<<16u);
+  plane[p.dst+2u*index+1u] = v.z | (v.w<<16u);
 }
 
 fn load4(i: u32) -> vec4<u32> {
@@ -125,7 +126,7 @@ fn load4(i: u32) -> vec4<u32> {
 }
 
 fn blurCol4(y: u32, i: u32, pitch: u32) {
-  let weights = pitch*p.h;
+  let weights = p.dst + pitch*p.h;
   let at = p.src+2u*i;
   var s = load4(at);
   if (p.radius > 0u) {
@@ -139,7 +140,7 @@ fn blurCol4(y: u32, i: u32, pitch: u32) {
     }
   }
   let v = min(vec4<u32>(255u),vec4<u32>(round(vec4<f32>(s)*p.factor)));
-  plane[i] = v.x | (v.y<<8u) | (v.z<<16u) | (v.w<<24u);
+  plane[p.dst+i] = v.x | (v.y<<8u) | (v.z<<16u) | (v.w<<24u);
 }
 
 @compute @workgroup_size(16, 16)
@@ -202,6 +203,7 @@ export class WebGPUCoverage {
     this.particles = new WebParticles(device);
     this.pairedEdges = true;
     this.gaussianBytes = 1;
+    this.gaussianBatch = 1;
     this.render = WebAssembly.promising(module._vmod_render);
     this.renderStill = WebAssembly.promising(module._vmod_render_still);
     this.renderRegion = WebAssembly.promising(module._vmod_render_region);
@@ -254,14 +256,23 @@ export class WebGPUCoverage {
       this.error = 'Incompatible Wasm and WebGPU edge layouts';
       return 0;
     }
-    const bytes = 4 * pitch * h;
-    const output = input[(count - 1) * passWords + 3] * 4;
+    // Independent compact Gaussian pairs use one prefix for their images
+    // and taps, followed by a single reusable 16-bit intermediate plane.
+    const batch = compact && count > 2;
+    const bytes = 4 * (batch ? words : pitch * h);
+    const output = batch ? 0 : input[(count - 1) * passWords + 3] * 4;
     try {
       device.pushErrorScope('out-of-memory');
       device.pushErrorScope('validation');
       let validation, allocation;
       try {
-        this.reserve(words * 4 + (compact ? bytes * 2 : bytes));
+        if (batch) {
+          let scratch = 0;
+          for (let i = 0; i < count * passWords; i += 2 * passWords)
+            scratch = Math.max(scratch, 8 * Math.ceil(input[i] / 4) * input[i+1]);
+          // reserve() gives half the allocation to the readback buffer.
+          this.reserve(Math.max(2 * bytes, bytes + scratch));
+        } else this.reserve(words * 4 + (compact ? bytes * 2 : bytes));
         for (let i = 0; i < count; i++)
           params.set(input.subarray(i * passWords, (i + 1) * passWords), i * stride / 4);
         queue.writeBuffer(this.storage, 0, heap.buffer, data, 4 * words);
@@ -271,7 +282,10 @@ export class WebGPUCoverage {
         pass.setPipeline(this.pipeline[input[4] >= 2 ? 1 : 0]);
         for (let i = 0; i < count; i++) {
           pass.setBindGroup(0, this.group, this.offsets, i, 1);
-          pass.dispatchWorkgroups(Math.ceil(pitch / 16), Math.ceil(h / 16));
+          if (batch) {
+            const j = i * passWords;
+            pass.dispatchWorkgroups(Math.ceil(input[j] / 64), Math.ceil(input[j+1] / 16));
+          } else pass.dispatchWorkgroups(Math.ceil(pitch / 16), Math.ceil(h / 16));
         }
         pass.end();
         encoder.copyBufferToBuffer(this.storage, output, this.readback, 0, bytes);

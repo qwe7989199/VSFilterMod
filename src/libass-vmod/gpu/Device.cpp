@@ -40,7 +40,7 @@ EM_JS(int, web_backend, (), {
     // Never send the extended picture layout to cached pre-crop JS.
     if (gpu.grid?.pictureWords === 14) {
         if (gpu.particles?.jobWords !== 16 || gpu.particles.configWords !== 15) return 4;
-        return gpu.gaussianBytes === 1 ? 6 : 5;
+        return gpu.gaussianBytes === 1 ? (gpu.gaussianBatch === 1 ? 7 : 6) : 5;
     }
     return gpu.pairedEdges ? 3 : 2;
 });
@@ -198,7 +198,7 @@ public:
     std::mutex busy;
     bool pairedEdges = false;
 #ifdef __EMSCRIPTEN__
-    bool grids = false, byteGaussian = false;
+    bool grids = false, byteGaussian = false, batchGaussian = false;
     int firstGpuEdge() const { return pairedEdges ? 24 : 48; }
 #endif
 
@@ -241,6 +241,7 @@ public:
             pairedEdges=type>=3;
             grids=type>=4;
             byteGaussian=type>=6;
+            batchGaussian=type>=7;
         }
 #elif defined(VMOD_VULKAN)
         const uint16_t one=1;
@@ -606,6 +607,62 @@ uint32_t gpuPasses(const Gpu* gpu) { return gpu ? gpu->dispatched.load() : 0; }
 uint32_t gpuFallbacks(const Gpu* gpu) { return gpu ? gpu->fallback.load() : 0; }
 
 #ifdef __EMSCRIPTEN__
+bool webGaussianBatch()
+{
+#ifdef VMOD_WEB_HELPERS
+    if(!emscripten_is_main_runtime_thread()) return false;
+#endif
+    const auto* gpu=currentGpu();
+    return gpu && gpu->batchGaussian && gpu->mode!=1 && !gpu->failed;
+}
+
+// A single round trip, still two independent dispatches per mask. Keep
+// the original coverage untouched until the whole readback succeeds.
+bool runWebGaussians(const Job* jobs, int count)
+{
+    if(!webGaussianBatch() || count<1 || count>64) return false;
+    auto* gpu=currentGpu();
+    std::unique_lock<std::mutex> lock(gpu->busy,std::try_to_lock);
+    if(!lock.owns_lock()) return false;
+    unsigned words=0, rows=0;
+    for(int i=0;i<count;++i)
+    {
+        const Job& j=jobs[i];
+        if(!gpu->eligible(j) || j.fine || j.direction || j.edgeBlur() || !webGaussianExtent(j.w,j.h))
+            return false;
+        words+=((j.w+3)/4)*j.h+j.radius+1;
+        rows+=j.h;
+    }
+    if(words>65536 || rows>8192) return false;
+    try
+    {
+        auto* data=gpu->device->mapCoverage(words);
+        if(!data) return false;
+        std::vector<Pass> passes(2*count);
+        unsigned pos=0;
+        for(int i=0;i<count;++i)
+        {
+            const Job& j=jobs[i];
+            const unsigned w=j.w, h=j.h, r=j.radius, n=((w+3)/4)*h;
+            gaussianBytes<true>(j,data+pos);
+            std::copy_n(j.tap,r+1,data+pos+n);
+            passes[2*i]={w,h,pos,words,0,r,0,4u,64.f/j.divisor};
+            passes[2*i+1]={w,h,words,pos,1,r,0,4u,1.f/(64.f*j.divisor)};
+            pos+=n+r+1;
+        }
+        if(gpu->device->run(data,words,passes.data(),2*count))
+        {
+            for(int i=0;i<count;++i) gaussianBytes<false>(jobs[i],data+passes[2*i].src);
+            gpu->dispatched.fetch_add(2*count,std::memory_order_relaxed);
+            return true;
+        }
+        gpu->failed=true;
+        gpu->fallback.fetch_add(1,std::memory_order_relaxed);
+    }
+    catch(...) {} // A staging allocation can retry as individual jobs.
+    return false;
+}
+
 bool webGridAvailable(uint64_t work)
 {
     Gpu* gpu=currentGpu();

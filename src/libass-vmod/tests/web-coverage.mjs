@@ -51,6 +51,40 @@ async function checkBlurPairs(worker, cpu) {
     compare(await worker.renderRegion(0,1440,810),ref,passes,'Blur pair '+b);
     check(!worker.info.fallbacks,'Blur pair fallback');
   }
+  // A repeated leading pair must wait for its shared mask. The following
+  // distinct small masks cross the batch boundary and retain every pass.
+  const little = (i,layer) => line(layer,'\\pos(110,100)\\bord0\\blur'+(1+i%4),
+    'm 0 0 l '+(13+i%17)+' 0 11 '+(7+i%11)+' 0 4');
+  const many = header+little(0,0)+little(0,1)+Array.from({length:66},(_,i)=>little(i+1,i+2)).join('');
+  await worker.load(many);
+  compare(await worker.renderRegion(0,1440,810),cpu.load(many).renderRegion(0,1440,810),
+    2*(1+66),'Gaussian batch');
+  check(!worker.info.fallbacks,'Gaussian batch fallback');
+  // Every 10 ms advances 1/8 pixel. Revisiting phases 1 and 2 after
+  // a whole-pixel translation must return filtered bytes, including
+  // the odd tail and the nonzero outline plane of alternate words.
+  const shifted=header+[[153,56],[224,112],[353,141],[489,92]].map(([w,h],i)=>{
+    const y=62+170*i;
+    return 'Dialogue: '+i+',0:00:00.00,0:00:03.00,Default,,0,0,0,,'+
+      '{\\an7\\fs1\\p1\\bord'+(i%2 ? 3 : 0)+'\\shad0\\blur'+(3+i)+
+      '\\move(100,'+y+',137.5,'+y+',0,3000)}m 0 0 l '+w+' 0 '+(w-17)+' '+h+' 0 '+(h-5)+'\n';
+  }).join('');
+  await worker.load(shifted);
+  cpu.load(shifted);
+  const frames=[0,10,20,30,90,100,170,180,10,20,0,90];
+  let revisits=0;
+  for (const t of frames) {
+    const out=await worker.renderRegion(t,1440,810);
+    const ref=cpu.renderRegion(t,1440,810);
+    check(out.data.length && out.data.length===ref.data.length &&
+          out.data.every((v,i)=>v===ref.data[i]) &&
+          ['left','right','top','bottom'].every(k=>out.bounds[k]===ref.bounds[k]),
+          'Gaussian phase mismatch at '+t);
+    if (t===90 || t===100 || t===170 || t===180)
+      revisits+=Number(out.activity.gpuPasses<8);
+    check(!worker.info.fallbacks,'Gaussian phase fallback');
+  }
+  check(revisits>0,'No Gaussian phase was reused');
   const animated = '\\move(-22,178,350,22)\\blur12\\t(0,3000,\\blur28)';
   const text = header+line(0,animated)+line(1,animated);
   await worker.load(text);

@@ -145,8 +145,10 @@ public:
     static PlainBatch* Current() { return active; }
     static void BeforeWrite();
     bool Pending() const { return count!=0; }
-#ifdef VMOD_NATIVE_REGION
+#if defined(VMOD_NATIVE_REGION) || defined(__EMSCRIPTEN__)
     bool Solids(const SubPicDesc& spd, CRect& box, const SolidBody* bodies, size_t n);
+#endif
+#ifdef VMOD_NATIVE_REGION
     void FinishRegion(const SubPicDesc& spd, const CRect& box);
 #endif
     bool Add(const RasterizerNfo& info, bool body, DWORD first, DWORD second, uint64_t* id, bool full,

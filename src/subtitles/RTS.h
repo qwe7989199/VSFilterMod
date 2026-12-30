@@ -393,6 +393,7 @@ public:
         ClipEdges clip;
         bool updateClip = false, invert = false;
         bool clipOnly = false; // retain the final static colours, even ones after the last transform
+        bool pulse = false; // a global alpha transform over a fixed Gaussian
     };
     std::unique_ptr<Repaint> m_repaint;
     // The interval where no transform changes layout or paint.

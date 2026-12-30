@@ -2831,6 +2831,56 @@ void Rasterizer::OfferPhase(vsfm::frame_coverage::Table& table) const
 }
 #endif
 
+#if defined(VMOD_SPAN_PREFIX) && defined(_VSMOD) && !defined(VSFM_DISABLE_TINY_BODY)
+// An unfiltered body needs no row bounds after coverage is resolved.
+// Keep the original prefix kernel for arbitrary paths. A rectangle can
+// additionally be integrated directly if every scan-converted eighth-row
+// has exactly the same two endpoints, with no holes or repeated rows.
+template<class Buffer>
+static void TinyBodyCoverage(unsigned char* dst, int w, int h, const Buffer& spans,
+                             unsigned xsub, unsigned ysub)
+{
+#ifndef VSFM_DISABLE_TINY_RECT
+    const size_t n = spans.size();
+    if(n && n <= size_t(h)*8)
+    {
+        const unsigned x0 = uint32_t(spans.front().first) + xsub - 0x40000000u;
+        const unsigned x1 = uint32_t(spans.front().second) + xsub - 0x40000000u;
+        const unsigned y0 = uint32_t(spans.front().first >> 32) + ysub - 0x40000000u;
+        const unsigned y1 = y0 + unsigned(n);
+        if(x0 < x1 && x1 <= unsigned(w)*8 && y0 < y1 && y1 <= unsigned(h)*8 &&
+           spans.back().first == spans.front().first + (uint64_t(n-1)<<32))
+        {
+            size_t k = 1;
+            for(; k < n; ++k)
+                if(spans[k].first != spans.front().first + (uint64_t(k)<<32) ||
+                   uint32_t(spans[k].second) != uint32_t(spans.front().second)) break;
+            if(k == n)
+            {
+                for(unsigned y = y0 >> 3; y*8 < y1; ++y)
+                {
+                    unsigned char* row = dst + 2*size_t(w)*y;
+                    const unsigned rows = (std::min)(y1, y*8+8) - (std::max)(y0, y*8);
+                    for(unsigned x = x0 >> 3; x*8 < x1; ++x)
+                    {
+                        const unsigned cols = (std::min)(x1, x*8+8) - (std::max)(x0, x*8);
+                        row[2*x] = (unsigned char)((rows*cols*255 + 32) >> 6);
+                    }
+                }
+                return;
+            }
+        }
+    }
+#endif
+    int lo[128], hi[128];
+    std::fill_n(lo,h,w);
+    std::fill_n(hi,h,0);
+    vsfm::AccumulatePlane(dst,w,lo,hi,spans,xsub,ysub);
+    for(int y = 0; y < h; ++y)
+        vsfm::ResolveCoverage(dst+2*size_t(w)*y,lo[y],hi[y],w);
+}
+#endif
+
 bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, double fGaussianBlurX, double fGaussianBlurY,
                            bool fine, int stampLimit, bool deferBlur, const RECT* rows, bool deferRim, bool flatGroup)
 {
@@ -3043,10 +3093,11 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
     // Compare both complete, ordered span lists and the padded subpixel
     // origin. Colours, clips and blending are applied later to each copy.
     auto* run = WebBlurRun::active;
-    const bool share = run && run->target==this && !repeat && !rows && !reuse && !fine &&
+    const bool independent = run && run->target==this && !reuse && !fine &&
                        !stampLimit && !deferBlur && mOverlayKept==2LL*mOverlayWidth*mOverlayHeight &&
                        !fBlur && fGaussianBlur>0 && !blurredAway && !mKeepSharp && mMotionOn==Still &&
                        !lens && !mWebMask.pending && mInnerOutlines.empty();
+    const bool share = independent && !repeat && !rows;
     if(share)
     {
         const auto* prev = run->source;
@@ -3056,14 +3107,37 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
            prev->mOverlayWidth==mOverlayWidth && prev->mOverlayHeight==mOverlayHeight &&
            prev->Outline()==Outline() && prev->mWideOutline==mWideOutline)
         {
+#ifdef VMOD_ACCEL
+            // Exact repeats can wait on their original job. Count the
+            // destination against the same queue limit, without submitting
+            // another dispatch or scheduling a read of unfinished pixels.
+            const bool waiting=std::any_of(run->pending.begin(),run->pending.end(),
+                [&](const WebBlurRun::Pending& p) { return p.pixels==prev->mpOverlayBuffer; });
+            if(waiting && run->pending.size()<64)
+            {
+                WebBlurRun::Pending copy{};
+                copy.pixels=mpOverlayBuffer;
+                copy.w=mOverlayWidth;
+                copy.h=mOverlayHeight;
+                copy.copyFrom=prev->mpOverlayBuffer;
+                run->pending.push_back(std::move(copy));
+                return true;
+            }
+            if(waiting) run->Flush();
+#endif
             memcpy(mpOverlayBuffer,prev->mpOverlayBuffer,(size_t)mOverlayKept);
             return true;
         }
     }
     vsfm::WebMasks* masks = nullptr;
-    if(repeat && mOverlayKept>=8192 && mOverlayKept<=384*1024)
+    // A plain Gaussian writes only the fill. Retain one byte per
+    // pixel at the same per-phase, per-word and global byte limits.
+    const bool bodyOnly = repeat && fGaussianBlur>0 && !fBlur && !rows &&
+                          !mWideBorder && mWideOutline.empty() && !mWebMask.pending &&
+                          !mWebMask.rx && !mWebMask.ry;
+    if(repeat && mOverlayKept>=8192 && mOverlayKept<=(bodyOnly ? 768 : 384)*1024)
     {
-        masks = vsfm::WebMasks::Prepare(mWebMask.phases,fBlur,beReach,fGaussianBlurX,fGaussianBlurY);
+        masks = vsfm::WebMasks::Prepare(mWebMask.phases,fBlur,beReach,fGaussianBlurX,fGaussianBlurY,bodyOnly);
         if(masks && masks->Read(phase,mOverlayWidth,mOverlayHeight,mpOverlayBuffer,mWebMask.id)) return true;
     }
 #endif
@@ -3156,6 +3230,18 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
             mOverlayWidth=mOverlayHeight=0;
             return true;
         }
+    }
+#endif
+#if defined(VMOD_SPAN_PREFIX) && defined(_VSMOD) && !defined(VSFM_DISABLE_TINY_BODY)
+    // The small pair was cleared above. This size cannot participate in
+    // frame coverage sharing, the Web phase cache or restricted row drawing.
+    if(mOverlayKept < 8192 && mOverlayHeight <= 128 && kCovered == 255 &&
+       !fine && !stampLimit && !deferBlur && !fBlur && !fGaussianBlurX && !fGaussianBlurY &&
+       !mKeepSharp && mMotionOn == Still && !lens && mInnerOutlines.empty() &&
+       mWideOutline.empty())
+    {
+        TinyBodyCoverage(mpOverlayBuffer,mOverlayWidth,mOverlayHeight,Outline(),xsub,ysub);
+        return true;
     }
 #endif
     auto paintPair = [&](byte* pixels, const tSpanBuffer& firstPlane, const tSpanBuffer& secondPlane)
@@ -3468,9 +3554,46 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
                 if(!vsfm::BlurStamp(mpOverlayBuffer, blurred, mOverlayWidth, mOverlayHeight, filter, from[blurred], to[blurred]))
                     return false;
             }
-            else if(!vsfm::BlurPlane(mpOverlayBuffer, blurred, mOverlayWidth, mOverlayHeight, filter, direction,
-                                     from[blurred], to[blurred], mpFine[blurred]))
-                return false;
+            else
+            {
+                bool queued=false;
+#if defined(__EMSCRIPTEN__) && defined(VMOD_ACCEL)
+                // Only an independent last operation in the owner pass can
+                // wait. No sharp copy, edge pass or inner rim may consume
+                // the pending coverage before PaintNoted joins.
+                if(independent && !mRim && !mResolvedEnd && !mpSharp && !direction &&
+                   vmod::webGaussianExtent(mOverlayWidth,mOverlayHeight) && vmod::webGaussianBatch())
+                {
+                    const int w=mOverlayWidth, h=mOverlayHeight;
+                    int y=0;
+                    while(y<h && from[blurred][y]>=to[blurred][y]) ++y;
+                    vsfm::BlurKernel k(filter);
+                    if(y<h && k.r>0 && k.r<=128 && k.divisor>0)
+                    {
+                        const unsigned words=((w+3)/4)*h+k.r+1;
+                        if(run->pending.size()>=64 || run->words+words>65536 || run->rows+h>8192)
+                            run->Flush();
+                        run->pending.push_back({mpOverlayBuffer,blurred,w,h,k.divisor,fGaussianBlur,
+                            std::move(k.tap),std::move(from[blurred]),std::move(to[blurred])});
+                        if(masks)
+                        {
+                            // A miss can populate its original cache only
+                            // after the final bytes have been unpacked.
+                            auto& p=run->pending.back();
+                            p.cacheOwner=this;
+                            p.phase=phase;
+                            masks=nullptr;
+                        }
+                        run->words+=words;
+                        run->rows+=h;
+                        queued=true;
+                    }
+                }
+#endif
+                if(!queued && !vsfm::BlurPlane(mpOverlayBuffer, blurred, mOverlayWidth, mOverlayHeight, filter,
+                                               direction, from[blurred], to[blurred], mpFine[blurred]))
+                    return false;
+            }
         }
 #ifdef _VSMOD
         if(mpSharp && mSharpW >= filter.width && mSharpH >= filter.width
@@ -3559,6 +3682,48 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
 #endif
     return true;
 }
+
+#if defined(__EMSCRIPTEN__) && defined(VMOD_ACCEL)
+void Rasterizer::WebBlurRun::Flush()
+{
+    if(pending.empty()) return;
+    vmod::Job jobs[64];
+    int n=0;
+    for(const auto& p : pending)
+    {
+        if(p.copyFrom) continue;
+        jobs[n++]={p.pixels,nullptr,p.plane,p.w,p.h,p.taps.data(),int(p.taps.size())-1,
+                   p.divisor,0,0,0,p.from.data(),p.to.data()};
+    }
+    if(!vmod::runWebGaussians(jobs,n))
+    {
+        // Failure leaves the interleaved input intact. The ordinary path
+        // handles a lost device and allocation failure exactly as before.
+        for(auto& p : pending)
+        {
+            if(p.copyFrom) continue;
+            const GaussianKernel filter(p.sigma);
+            if(!vsfm::BlurPlane(p.pixels,p.plane,p.w,p.h,filter,0,p.from,p.to,nullptr))
+                throw std::bad_alloc();
+        }
+    }
+    for(auto& p : pending)
+    {
+        if(p.copyFrom) std::memcpy(p.pixels,p.copyFrom,2u*p.w*p.h);
+        // GPU readback or the complete CPU retry succeeded. Never store a
+        // partial result, or borrow a WebMasks pointer across suspension.
+        if(auto* word=p.cacheOwner; word && word->mpOverlayBuffer==p.pixels)
+        {
+            auto& state=word->mWebMask;
+            if(state.phases && !state.id)
+                state.phases->Keep(p.phase,p.w,p.h,p.pixels,state.id);
+        }
+        if(p.dirty) *p.dirty=false;
+    }
+    pending.clear();
+    words=rows=0;
+}
+#endif
 
 ///////////////////////////////////////////////////////////////////////////
 

@@ -360,7 +360,8 @@ protected:
     // own mask identity, even if an old buffer address is used again.
     struct MaskState
     {
-        uint64_t id = 0, shape = 0;
+        mutable uint64_t id = 0;
+        uint64_t shape = 0;
         // A direct first paint has no stored span list. Retain its
         // pen so a later placement (or a copy) can materialize one.
         int rx=0, ry=0;
@@ -519,6 +520,24 @@ public:
         const Rasterizer* source = nullptr;
         int x = 0, y = 0;
         double gx = 0, gy = 0;
+#ifdef VMOD_ACCEL
+        struct Pending
+        {
+            unsigned char* pixels;
+            int plane, w, h, divisor;
+            double sigma;
+            std::vector<int> taps, from, to;
+            bool* dirty = nullptr;
+            // PaintNoted owns the word until Flush. Its phase cache stays
+            // in the word, including when the render is interrupted.
+            Rasterizer* cacheOwner = nullptr;
+            int phase = 0;
+            const unsigned char* copyFrom = nullptr;
+        };
+        std::vector<Pending> pending;
+        unsigned words = 0, rows = 0;
+        void Flush();
+#endif
         WebBlurRun() { active = this; }
         ~WebBlurRun() { active = outer; }
     };
@@ -569,6 +588,9 @@ public:
 #endif
     // Only the solid group compositor can borrow an incomplete body.
     const vsfm::RimRow* FlatRows() const { return mRim && mRim->bodyOnly ? RimRows() : nullptr; }
+#ifdef __EMSCRIPTEN__
+    uint64_t& CoverageID() const { return mWebMask.id; }
+#endif
     const BYTE* Coverage(int ax, int ay, int& w, int& h, int& x, int& y, bool readFlatRows = false) const;
     // the same without the lens and the moves of its camera, where the word has it so (Softens)
     const BYTE* CardCoverage(int ax, int ay, int& w, int& h, int& x, int& y) const;

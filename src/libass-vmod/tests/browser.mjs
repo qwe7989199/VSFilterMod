@@ -545,6 +545,7 @@ export async function verifyVideo(file = 'video.webm', blob = true) {
 // Compare the four-lane kernel against the original scalar WebGPU
 // kernel. Odd strides exercise row tails. Disabled axes still normalize.
 async function checkGaussianJobs(gpu) {
+  const pairs = [];
   const tests = [
     [1,1,1,1], [2,7,3,0], [3,1,0,2], [4,5,4,4], [5,3,5,5],
     [15,13,6,6], [16,17,7,0], [17,32,0,8], [63,49,13,13],
@@ -571,7 +572,9 @@ async function checkGaussianJobs(gpu) {
       f[17] = 1/(64*(ry ? sum : 1));
       const last = data+4*pitch*h;
       const tail = heap.slice(last);
+      const before = compact ? heap.slice(data,passes) : null;
       check(await gpu.run(heap,data,words,passes,2), 'Gaussian dispatch '+gpu.error);
+      if (compact) pairs.push({before, after: heap.slice(data,passes), params: p.slice()});
       check(heap.subarray(0,data).every(x=>x===73) && same(heap.subarray(last),tail),
         'Gaussian transfer changed adjacent memory');
       const out = new Uint8Array(w*h);
@@ -579,6 +582,30 @@ async function checkGaussianJobs(gpu) {
       return out;
     };
     check(same(await run(false),await run(true)), 'Gaussian mismatch '+[w,h,rx,ry]);
+  }
+  // Mix pitches and weights in one round trip, including unaligned row
+  // tails. Each image, its padding and the taps must match a separate run.
+  const data = 16, bytes = pairs.reduce((n,p) => n+p.before.length, 0);
+  const words = bytes/4, passes = data+bytes;
+  const heap = new Uint8Array(passes+72*pairs.length);
+  heap.fill(91,0,data);
+  let at = data;
+  for (let i=0; i<pairs.length; ++i) {
+    const {before, params} = pairs[i];
+    heap.set(before,at);
+    params[2] = params[12] = (at-data)/4;
+    params[3] = params[11] = words;
+    new Uint32Array(heap.buffer,passes+72*i,18).set(params);
+    at += before.length;
+  }
+  const tail = heap.slice(passes);
+  check(await gpu.run(heap,data,words,passes,2*pairs.length), 'Batch dispatch '+gpu.error);
+  check(heap.subarray(0,data).every(v=>v===91) && same(heap.subarray(passes),tail),
+    'Batch changed adjacent memory');
+  at = data;
+  for (const {after} of pairs) {
+    check(same(heap.subarray(at,at+after.length),after),'Batch mismatch at '+at);
+    at += after.length;
   }
   return tests.length;
 }

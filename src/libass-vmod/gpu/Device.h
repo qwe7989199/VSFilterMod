@@ -108,6 +108,15 @@ bool runParticles(const vsfm::particles::Config&, vsfm::particles::Packet&,
 void rejectParticles(bool lost=false);
 #endif
 #ifdef __EMSCRIPTEN__
+// Keep the batch within the same 512 KiB storage / 256 KiB readback
+// allocation. Its scratch holds one 16-bit plane at a time. Limit the
+// number of retained row intervals as well as the number of input words.
+inline bool webGaussianExtent(int w, int h)
+{
+    return w>0 && w<=1024 && h>0 && h<=512 && ((w+3)/4)*h<=32768;
+}
+bool webGaussianBatch();
+bool runWebGaussians(const Job* jobs, int count);
 bool webGridAvailable(uint64_t work);
 bool runWebGrid(const void* batch, int count, bool shortJob);
 #endif
