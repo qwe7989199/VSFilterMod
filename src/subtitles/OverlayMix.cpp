@@ -2100,6 +2100,29 @@ void PlainBatch::Rows(int first, int last) const
     {
         const Piece& p = pieces[i];
         const int end = min(last - p.top, p.h);
+#ifndef VSFM_DISABLE_NARROW_ROWS
+        // A very narrow body has no complete AVX2 group. Avoid a temporary
+        // tail, a masked write and a lane reset for every scanline. Only
+        // read individual coverage bytes, even for a clipped full outline.
+        if(p.w < 8 && p.body && p.coverage && !p.rim && p.split == p.w)
+        {
+            const DWORD alpha = p.first >> 24;
+            if(!alpha) continue;
+            for(int y = max(first - p.top, 0); y < end; ++y)
+            {
+                DWORD* dst = p.dst + ptrdiff_t(y) * (frame.pitch / 4);
+                const BYTE* s = p.coverage + ptrdiff_t(y) * p.step;
+                for(int x = 0; x < p.w; ++x)
+                {
+                    const DWORD k = s[2*x];
+                    if(!k) continue;
+                    const DWORD a = alpha == 255 ? k : Of255(k * alpha);
+                    dst[x] = a == 255 ? p.first & 0xffffff : ColourOver(dst[x], p.first, a);
+                }
+            }
+            continue;
+        }
+#endif
         for(int y = max(first - p.top, 0); y < end; ++y)
         {
             DWORD* dst = p.dst + ptrdiff_t(y) * (frame.pitch / 4);
@@ -2125,9 +2148,22 @@ void PlainBatch::Flush(bool parallel)
     // One plain mask is usually cheaper than the same area spread over
     // several layers. Leave short single-piece runs on the calling thread.
     const int minimum = count == 1 ? 192 * 1024 : 128 * 1024;
-    if(parallel && pixels >= minimum)
+    long long work = pixels;
+#ifndef VSFM_DISABLE_TALL_BATCH
+    // A narrow row still requires a destination and a coverage lookup.
+    // Charge at most one vector for those short tails, only when the
+    // regular policy would otherwise leave a long stack on one worker.
+    if(parallel && count >= 32 && bottom - top >= 128 && pixels < minimum)
+        for(int i = 0; i < count && work < minimum; ++i)
+        {
+            const Piece& p = pieces[i];
+            if(p.coverage && p.body && !p.rim && p.split == p.w && p.w < 8)
+                work += (8 - p.w) * int64_t(p.h);
+        }
+#endif
+    if(parallel && work >= minimum)
         vsfm::ParallelRows(bottom - top, 1, [&](int a, int b) { Rows(top + a, top + b); },
-                           pixels >= 512 * 1024 ? 16 : 8, 0);
+                           pixels < minimum ? 32 : pixels >= 512 * 1024 ? 16 : 8, 0);
     else Rows(top, bottom);
     count = bottom = 0;
     top = frame.h;

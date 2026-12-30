@@ -2837,7 +2837,7 @@ void Rasterizer::OfferPhase(vsfm::frame_coverage::Table& table) const
 // additionally be integrated directly if every scan-converted eighth-row
 // has exactly the same two endpoints, with no holes or repeated rows.
 template<class Buffer>
-static void TinyBodyCoverage(unsigned char* dst, int w, int h, const Buffer& spans,
+static bool TinyBodyCoverage(unsigned char* dst, int w, int h, const Buffer& spans,
                              unsigned xsub, unsigned ysub)
 {
 #ifndef VSFM_DISABLE_TINY_RECT
@@ -2867,17 +2867,21 @@ static void TinyBodyCoverage(unsigned char* dst, int w, int h, const Buffer& spa
                         row[2*x] = (unsigned char)((rows*cols*255 + 32) >> 6);
                     }
                 }
-                return;
+                return true;
             }
         }
     }
 #endif
+    // The exact rectangle needs no per-row storage. A taller non-rectangle
+    // reaches this point with the original clear intact and uses paintPair.
+    if(h > 128) return false;
     int lo[128], hi[128];
     std::fill_n(lo,h,w);
     std::fill_n(hi,h,0);
     vsfm::AccumulatePlane(dst,w,lo,hi,spans,xsub,ysub);
     for(int y = 0; y < h; ++y)
         vsfm::ResolveCoverage(dst+2*size_t(w)*y,lo[y],hi[y],w);
+    return true;
 }
 #endif
 
@@ -3235,13 +3239,17 @@ bool Rasterizer::Rasterize(int xsub, int ysub, double fBlur, double beReach, dou
 #if defined(VMOD_SPAN_PREFIX) && defined(_VSMOD) && !defined(VSFM_DISABLE_TINY_BODY)
     // The small pair was cleared above. This size cannot participate in
     // frame coverage sharing, the Web phase cache or restricted row drawing.
-    if(mOverlayKept < 8192 && mOverlayHeight <= 128 && kCovered == 255 &&
+    if(mOverlayKept < 8192 && (mOverlayHeight <= 128
+#if defined(_M_X64) && !defined(VSFM_DISABLE_TALL_RECT)
+       || mOverlayWidth < 8
+#endif
+       ) && kCovered == 255 &&
        !fine && !stampLimit && !deferBlur && !fBlur && !fGaussianBlurX && !fGaussianBlurY &&
        !mKeepSharp && mMotionOn == Still && !lens && mInnerOutlines.empty() &&
        mWideOutline.empty())
     {
-        TinyBodyCoverage(mpOverlayBuffer,mOverlayWidth,mOverlayHeight,Outline(),xsub,ysub);
-        return true;
+        if(TinyBodyCoverage(mpOverlayBuffer,mOverlayWidth,mOverlayHeight,Outline(),xsub,ysub))
+            return true;
     }
 #endif
     auto paintPair = [&](byte* pixels, const tSpanBuffer& firstPlane, const tSpanBuffer& secondPlane)
